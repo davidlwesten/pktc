@@ -342,7 +342,8 @@ class Emitter:
         if len(one) <= WIDTH:
             return [one]
         words = text.split(" ")
-        first = next(i for i in range(len(words), 0, -1)
+        # at least one word goes on the second line, with the closing */
+        first = next(i for i in range(len(words) - 1, 0, -1)
                      if len("/* " + " ".join(words[:i])) <= WIDTH)
         return ["/* " + " ".join(words[:first]), " * " + " ".join(words[first:]) + " */"]
 

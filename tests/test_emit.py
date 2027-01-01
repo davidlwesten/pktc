@@ -331,6 +331,12 @@ class Output(unittest.TestCase):
         long = [l for text in files.values() for l in text.splitlines() if len(l) > 79]
         self.assertEqual(long, [])
 
+    def test_comment_wraps_with_words(self):
+        # fits but for its closing */: the last word moves down with it
+        h, _, _ = generate("protocol p;\nmessage Abcdefghijklmnop { a: u8; }\n")
+        self.assertIn("/* Exact number of bytes p_abcdefghijklmnop_encode will write, "
+                      "if it\n * succeeds. */", h)
+
     def test_strict_round_trip_only_without_reserved(self):
         self.assertIn("give back the input exactly", fuzz_source(DEMO))
         self.assertIn("has reserved fields or padding", fuzz_source(BITS))
