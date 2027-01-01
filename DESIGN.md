@@ -471,6 +471,56 @@ covered. Until then, 0.x releases may break any of them. Tag 1.0 when:
     header;
 - someone other than the author has written a schema with it.
 
+**BPF decoding.** A STUN server answering Binding requests from XDP
+needs a decoder that the kernel's verifier accepts. Today's output fails
+there for three reasons: the public functions are global, so the verifier
+checks each on its own and rejects the buffer pointers they take; it calls
+`memcpy`, `memset` and `memchr`, plus a `memset` that clang emits for
+struct initializers; and its `end - p` bounds checks prove nothing to the
+verifier. The grammar itself needs no restriction: the checker already
+rejects recursive structs, and every construct is a bounded read. The
+plan is to split decode into two layers:
+- *A core layer* decodes from a base and a length into views that are an
+  offset and a length. It checks bounds with an index cursor, bounds each
+  list loop by the remaining length divided by the element's minimum
+  size, and calls no libc. Three macros are the only difference between
+  the builds:
+
+  | Macro | BPF | Native |
+  |---|---|---|
+  | Offset mask | `off & (CAP - 1)` | `off` |
+  | Inlining | `__always_inline` | `static inline` |
+  | Loop | `bpf_for` | `for` |
+
+  In BPF the entry point clamps `len` to a power-of-two `CAP` and decodes
+  from a copy of the packet in a map buffer, not from the packet itself:
+  a masked offset into a map value is always in bounds, whereas reading
+  the packet at variable offsets depends on verifier rules that differ
+  between kernels. The copy also covers multi-buffer frames. Messages
+  longer than `CAP` are left to userspace. `bpf_for` is checked once per
+  loop body rather than once per iteration, which keeps nested lists and
+  `switch`es inside loops within the verifier's instruction budget.
+  Decoded structs that do not fit the 512-byte stack go in a per-CPU map.
+- *The friendly layer* is today's API: `_decode` with pointer views and
+  the list iterators, each calling the core and turning offsets into
+  pointers (`base + off`). Encode and `_encoded_size` stay as they are;
+  BPF gets an encoder only when an XDP program needs one.
+
+The cost is a second decoded type for each struct holding a view, plus
+generated conversion code. In return, one decoder carries all the logic,
+and native fuzzing exercises the same code that runs in the kernel.
+Steps:
+1. Done: core plus friendly decode, natively (see "Generated C"). Decode
+   is as fast as before with gcc and clang.
+2. `--bpf` output: the BPF macros, `CAP`, and a BPF entry point per
+   message. Tests compile it with `clang -target bpf` and check the
+   object has no external calls and no global functions other than the
+   caller's. Loading it needs root, so the verifier check stays with the
+   XDP program that uses it.
+3. Fuzz the core built with the BPF macros on the host (masking an
+   identity below `CAP`) against the friendly decoder: every input must
+   decode the same way, or be longer than `CAP`.
+
 **Smaller items:**
 - `INVALID` does not say which field failed, which makes bad packets
   hard to debug.
