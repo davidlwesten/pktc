@@ -491,8 +491,9 @@ class Bpf(unittest.TestCase):
             (d / f"{name}_gen.h").write_text(h)
             (d / f"{name}_core.h").write_text(core)
             (d / "probe.c").write_text("\n".join(probe) + "\n")
-            build = subprocess.run([FUZZ_CC, "-std=c23", "-O2", "--target=bpf", "-Wall",
-                                    "-Wextra", "-Werror", "-S", "probe.c", "-o", "-"],
+            build = subprocess.run([FUZZ_CC, "-std=c23", "-O2", "--target=bpf",
+                                    "-ffreestanding", "-Wall", "-Wextra", "-Werror",
+                                    "-S", "probe.c", "-o", "-"],
                                    cwd=d, capture_output=True, text=True)
             self.assertEqual(build.returncode, 0, build.stderr)
             asm = build.stdout
