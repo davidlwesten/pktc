@@ -648,6 +648,96 @@ Steps:
    with gcc and a fifth less with clang.
 3. The STUN server's XDP program builds its answer with them.
 
+**Extending a schema.** Many protocols define a base and let later RFCs
+add to it: STUN's attribute types and methods, DHCP options, DNS record
+types, BGP path attributes, TLS extensions, PCP opcodes. The base fixes
+a framing (usually a type, a length and a value) and a registry of
+types; an extension adds registry entries and the layout of each one's
+value. A STUN server doing NAT behavior discovery (RFC 5780) is the
+first case: it adds CHANGE-REQUEST, RESPONSE-PORT, PADDING,
+RESPONSE-ORIGIN and OTHER-ADDRESS to STUN without changing the library
+that decodes STUN.
+
+- *Layered, not merged.* pktc generates only the extension. The base's
+  generated code is used as its project ships it and is never
+  regenerated, so a program links one copy of it and several extensions
+  can sit on one base independently. The base decoder still sees an
+  added value as one it does not know, with its bytes: STUN's attribute
+  value is a `u8[length]` view, and a base `switch` passes unknown arms
+  to its `_ => u8[..]` fallback. The extension decodes those bytes with
+  its own decoders. A base whose `switch` has no fallback cannot be
+  extended there, which is the base's choice to make.
+- *Syntax.* The schema names its base first, then adds to it:
+
+  ```
+  protocol stund_wire;
+  extend "stun.pkt";
+
+  extend enum AttributeType {
+    CHANGE_REQUEST = 0x0003,
+    PADDING = 0x0026,
+    RESPONSE_PORT = 0x0027,
+    RESPONSE_ORIGIN = 0x802B,
+    OTHER_ADDRESS = 0x802C,
+  }
+
+  message ChangeRequest {
+    _: u29 = 0;
+    change_ip: u1;
+    change_port: u1;
+    _: u1 = 0;
+  }
+  ```
+
+  `extend "file"` is resolved against `-I` directories, as a C include
+  is, so a build can point at the base project's source. The base's
+  types, enums and constants are in scope by name (`Address` needs no
+  copy); `endian` comes from the base and cannot be restated. One base
+  per schema; an extension of an extension waits for a use.
+- *Checking.* The checker parses and checks the base as usual, then the
+  extension against it: an added enum value or name must not already be
+  in the enum, and the extension cannot redefine a base name. An
+  extension that adds no values is plain reuse of the base's types, so
+  no separate `import` is needed until a schema wants types without
+  being an extension.
+- *Generated C.* The extension's files include the base's `_gen.h` and
+  `_core.h` and use the base's cursors, spans, marks, `CAP`, `LIST_MAX`
+  and, for base types such as `Address`, its structs and functions. So
+  an extension writer takes the base's `struct stun_wire_wr`, and the
+  XDP answer writes RESPONSE-ORIGIN into the attribute that
+  `stun_wire_attribute_value_begin` opened. Its own names carry its own
+  prefix (`stund_wire_change_request_read`), and added enum values
+  become a separate C enum under that prefix, since C cannot add to
+  the base's. The base's `_core.h` emits only the primitives the base
+  uses, so the extension emits the ones it needs under its own prefix,
+  on the base's cursor types; they are a few lines each.
+- *Keeping the two in step.* The base schema and the base's generated
+  headers must come from the same version of the base. A build gets
+  both from one checkout, which is what the `-I` lookup encourages; the
+  generated extension records the base schema's hash in a comment and a
+  `static_assert` against a `<BASE>_SCHEMA_HASH` the base's `_core.h`
+  defines, so a mismatch fails to compile instead of misreading.
+- *Fuzzing.* `--fuzz` writes a harness for the extension's own
+  messages, with the same packet and recipe checks. The base's recipe
+  builders are static in the base's harness, so the extension's harness
+  generates its own for the base types it uses, such as `Address`. The
+  two layers are not fuzzed together: pktc does not know which added
+  value goes with which message, so it cannot build a STUN message whose
+  attributes hold extension values. Declaring that binding (for example
+  `extend Attribute.value by type { CHANGE_REQUEST => ChangeRequest }`)
+  would let the harness do it and pktc generate the dispatch, but needs
+  the base to type `Attribute.type` as `AttributeType`; it waits for a
+  base with enough extension values to want it, such as TURN's.
+
+Steps:
+1. `extend "file"`, `-I`, base names in scope, `extend enum`, and the
+   checker rules, with tests.
+2. Generated extension files on the base's headers, and the schema hash
+   in both.
+3. An `examples/stun-nat` schema extending `examples/stun`, tested native
+   and in the BPF probe with a base type (`Address`) and an added one.
+4. The STUN server's RFC 5780 schema on libstun's `stun.pkt`.
+
 **Smaller items:**
 - `INVALID` does not say which field failed, which makes bad packets
   hard to debug.
