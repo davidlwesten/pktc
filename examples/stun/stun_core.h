@@ -1,0 +1,317 @@
+/* Generated from stun.pkt -- do not edit.
+ *
+ * The decode layer under stun_gen.c: views are offsets into the buffer
+ * rather than pointers. It is not a stable API and may change in any pktc
+ * release. A BPF program can include it directly: built for BPF, every
+ * read is masked to STUN_CAP, a power of two the program may define first
+ * (default 2048). The buffer must hold STUN_CAP bytes, and longer
+ * messages are rejected.
+ */
+#ifndef STUN_CORE_H
+#define STUN_CORE_H
+
+#include "stun_gen.h"
+
+#ifdef __bpf__
+#ifndef STUN_CAP
+#define STUN_CAP 2048
+#endif
+static_assert((STUN_CAP & (STUN_CAP - 1)) == 0,
+              "STUN_CAP must be a power of two");
+#define STUN_INLINE static inline __attribute__((always_inline))
+#define STUN_AT(off) ((off) & (STUN_CAP - 1))
+#else
+#define STUN_INLINE static inline
+#define STUN_AT(off) (off)
+#endif
+
+/* ---- wire primitives ---------------------------------------------------- */
+
+/* Read cursor over buf[off, end). Every read checks bounds first. */
+struct stun_rd {
+    const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* A view decoded from buf, as an offset into it and a length. */
+struct stun_span {
+    size_t off;
+    size_t len;
+};
+
+STUN_INLINE size_t stun_rd_left(const struct stun_rd *r) {
+    return r->end - r->off;
+}
+
+/* The byte i past the cursor; callers check bounds first. */
+STUN_INLINE uint8_t stun_rd_at(const struct stun_rd *r, size_t i) {
+    return r->buf[STUN_AT(r->off + i)];
+}
+
+STUN_INLINE bool stun_rd_u8(struct stun_rd *r, uint8_t *v) {
+    if (stun_rd_left(r) < 1)
+        return false;
+    *v = stun_rd_at(r, 0);
+    r->off += 1;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_u16(struct stun_rd *r, uint16_t *v) {
+    if (stun_rd_left(r) < 2)
+        return false;
+    *v = (uint16_t)((uint16_t)stun_rd_at(r, 0) << 8 | stun_rd_at(r, 1));
+    r->off += 2;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_u24(struct stun_rd *r, uint32_t *v) {
+    if (stun_rd_left(r) < 3)
+        return false;
+    *v = (uint32_t)stun_rd_at(r, 0) << 16 | (uint32_t)stun_rd_at(r, 1) << 8
+       | stun_rd_at(r, 2);
+    r->off += 3;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_u32(struct stun_rd *r, uint32_t *v) {
+    if (stun_rd_left(r) < 4)
+        return false;
+    *v = (uint32_t)stun_rd_at(r, 0) << 24 | (uint32_t)stun_rd_at(r, 1) << 16
+       | (uint32_t)stun_rd_at(r, 2) << 8 | stun_rd_at(r, 3);
+    r->off += 4;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_skip(struct stun_rd *r, size_t n) {
+    if (stun_rd_left(r) < n)
+        return false;
+    r->off += n;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_raw(struct stun_rd *r, uint8_t *dst, size_t n) {
+    if (stun_rd_left(r) < n)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = stun_rd_at(r, i);
+    r->off += n;
+    return true;
+}
+
+/* Splits the next n bytes off r into sub. */
+STUN_INLINE bool stun_rd_sub(struct stun_rd *r, struct stun_rd *sub,
+                           size_t n) {
+    if (stun_rd_left(r) < n)
+        return false;
+    sub->buf = r->buf;
+    sub->off = r->off;
+    sub->end = r->off + n;
+    r->off += n;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_rest(struct stun_rd *r, struct stun_span *v) {
+    v->off = r->off;
+    v->len = stun_rd_left(r);
+    r->off = r->end;
+    return true;
+}
+
+STUN_INLINE bool stun_rd_bytes(struct stun_rd *r, struct stun_span *v,
+                             size_t n) {
+    if (stun_rd_left(r) < n)
+        return false;
+    v->off = r->off;
+    v->len = n;
+    r->off += n;
+    return true;
+}
+
+/* Zero bytes that pad n bytes to a multiple of align. */
+STUN_INLINE size_t stun_pad_len(size_t n, size_t align) {
+    return (align - n % align) % align;
+}
+
+#define STUN_CHECK(cond) \
+    do { \
+        if (!(cond)) \
+            return false; \
+    } while (0)
+
+/* ---- struct Attribute --------------------------------------------------- */
+
+/* Attribute with offsets into the decoded buffer for views. */
+struct stun_attribute_core {
+    enum stun_attribute_type type;
+    struct stun_span value;
+};
+
+STUN_INLINE bool stun_attribute_read(struct stun_rd *r,
+                                     struct stun_attribute_core *out) {
+    STUN_CHECK(stun_rd_u16(r, &out->type));
+    uint16_t value_len;
+    STUN_CHECK(stun_rd_u16(r, &value_len));
+    STUN_CHECK(stun_rd_bytes(r, &out->value, value_len));
+    return stun_rd_skip(r, stun_pad_len(value_len, 4));
+}
+
+/* ---- Attribute[..] ------------------------------------------------------ */
+
+/* Consumes the rest of r. Fails unless it is a whole number of Attributes. */
+STUN_INLINE bool stun_attribute_list_read(struct stun_rd *r,
+                                          struct stun_span *out) {
+    size_t start = r->off;
+    struct stun_attribute_core tmp;
+    /* Each Attribute takes at least 4 bytes, which bounds the loop. */
+    for (size_t n = stun_rd_left(r) / 4; n != 0 && r->off != r->end; n--)
+        STUN_CHECK(stun_attribute_read(r, &tmp));
+    out->off = start;
+    out->len = r->off - start;
+    return r->off == r->end;
+}
+
+/* ---- message Message ---------------------------------------------------- */
+
+/* Message with offsets into the decoded buffer for views. */
+struct stun_message_core {
+    enum stun_type type;
+    uint8_t transaction_id[12];
+    struct stun_span attributes;
+};
+
+STUN_INLINE bool stun_message_read(struct stun_rd *r,
+                                   struct stun_message_core *out) {
+    uint16_t bits0;
+    STUN_CHECK(stun_rd_u16(r, &bits0));
+    STUN_CHECK((bits0 >> 14) == 0);
+    out->type = (enum stun_type)(bits0 & 0x3fff);
+    uint16_t attributes_len;
+    STUN_CHECK(stun_rd_u16(r, &attributes_len));
+    uint32_t bits2;
+    STUN_CHECK(stun_rd_u32(r, &bits2));
+    STUN_CHECK(bits2 == 0x2112a442);
+    STUN_CHECK(stun_rd_raw(r, out->transaction_id, 12));
+    struct stun_rd attributes_r;
+    STUN_CHECK(stun_rd_sub(r, &attributes_r, attributes_len));
+    return stun_attribute_list_read(&attributes_r, &out->attributes);
+}
+
+/* Decode one Message; views in *out are offsets into buf. */
+STUN_INLINE stun_status stun_message_core_decode(struct stun_message_core *out,
+                                                 const uint8_t *buf,
+                                                 size_t len) {
+#ifdef __bpf__
+    if (len > STUN_CAP)
+        return STUN_INVALID;
+#endif
+    struct stun_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!stun_message_read(&r, out) || r.off != r.end)
+        return STUN_INVALID;
+    return STUN_OK;
+}
+
+/* ---- struct Ipv4 -------------------------------------------------------- */
+
+STUN_INLINE bool stun_ipv4_read(struct stun_rd *r, struct stun_ipv4 *out) {
+    return stun_rd_raw(r, out->addr, 4);
+}
+
+/* ---- struct Ipv6 -------------------------------------------------------- */
+
+STUN_INLINE bool stun_ipv6_read(struct stun_rd *r, struct stun_ipv6 *out) {
+    return stun_rd_raw(r, out->addr, 16);
+}
+
+/* ---- message Address ---------------------------------------------------- */
+
+STUN_INLINE bool stun_address_address_read(struct stun_rd *r,
+                                           struct stun_address *out) {
+    switch (out->family) {
+    case STUN_FAMILY_IPV4:
+        return stun_ipv4_read(r, &out->address.ipv4);
+    case STUN_FAMILY_IPV6:
+        return stun_ipv6_read(r, &out->address.ipv6);
+    default:
+        return false; /* unknown tag */
+    }
+}
+
+STUN_INLINE bool stun_address_read(struct stun_rd *r,
+                                   struct stun_address *out) {
+    STUN_CHECK(stun_rd_skip(r, 1));
+    STUN_CHECK(stun_rd_u8(r, &out->family));
+    STUN_CHECK(stun_rd_u16(r, &out->port));
+    return stun_address_address_read(r, out);
+}
+
+/* Decode one Address; views in *out are offsets into buf. */
+STUN_INLINE stun_status stun_address_core_decode(struct stun_address *out,
+                                                 const uint8_t *buf,
+                                                 size_t len) {
+#ifdef __bpf__
+    if (len > STUN_CAP)
+        return STUN_INVALID;
+#endif
+    struct stun_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!stun_address_read(&r, out) || r.off != r.end)
+        return STUN_INVALID;
+    return STUN_OK;
+}
+
+/* ---- message ErrorCode -------------------------------------------------- */
+
+/* ErrorCode with offsets into the decoded buffer for views. */
+struct stun_error_code_core {
+    uint8_t class;
+    uint8_t number;
+    struct stun_span reason;
+};
+
+STUN_INLINE bool stun_error_code_read(struct stun_rd *r,
+                                      struct stun_error_code_core *out) {
+    uint32_t bits0;
+    STUN_CHECK(stun_rd_u24(r, &bits0));
+    out->class = (uint8_t)(bits0 & 0x7);
+    STUN_CHECK(stun_rd_u8(r, &out->number));
+    return stun_rd_rest(r, &out->reason);
+}
+
+/* Decode one ErrorCode; views in *out are offsets into buf. */
+STUN_INLINE stun_status stun_error_code_core_decode(
+    struct stun_error_code_core *out, const uint8_t *buf, size_t len) {
+#ifdef __bpf__
+    if (len > STUN_CAP)
+        return STUN_INVALID;
+#endif
+    struct stun_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!stun_error_code_read(&r, out) || r.off != r.end)
+        return STUN_INVALID;
+    return STUN_OK;
+}
+
+/* ---- message Fingerprint ------------------------------------------------ */
+
+STUN_INLINE bool stun_fingerprint_read(struct stun_rd *r,
+                                       struct stun_fingerprint *out) {
+    return stun_rd_u32(r, &out->crc);
+}
+
+/* Decode one Fingerprint; views in *out are offsets into buf. */
+STUN_INLINE stun_status stun_fingerprint_core_decode(
+    struct stun_fingerprint *out, const uint8_t *buf, size_t len) {
+#ifdef __bpf__
+    if (len > STUN_CAP)
+        return STUN_INVALID;
+#endif
+    struct stun_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!stun_fingerprint_read(&r, out) || r.off != r.end)
+        return STUN_INVALID;
+    return STUN_OK;
+}
+
+#endif

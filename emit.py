@@ -102,19 +102,20 @@ def finish(lines: list[str], macro: str, last: str) -> list[str]:
     return lines + [last]
 
 
-def file_names(proto: str, name: str | None = None) -> tuple[str, str, str]:
-    """Output file names: (header, source, fuzz harness). By default
-    <proto>_gen.h, <proto>_gen.c and <proto>_fuzz.c; with a name,
-    <name>.h, <name>.c and <name>_fuzz.c. C names don't depend on them."""
+def file_names(proto: str, name: str | None = None) -> tuple[str, str, str, str]:
+    """Output file names: (header, core header, source, fuzz harness). By
+    default <proto>_gen.h, <proto>_core.h, <proto>_gen.c and <proto>_fuzz.c;
+    with a name, <name>.h, <name>_core.h, <name>.c and <name>_fuzz.c. C names
+    don't depend on them."""
     if name is None:
-        return f"{proto}_gen.h", f"{proto}_gen.c", f"{proto}_fuzz.c"
-    return f"{name}.h", f"{name}.c", f"{name}_fuzz.c"
+        return f"{proto}_gen.h", f"{proto}_core.h", f"{proto}_gen.c", f"{proto}_fuzz.c"
+    return f"{name}.h", f"{name}_core.h", f"{name}.c", f"{name}_fuzz.c"
 
 
 class Emitter:
     def __init__(self, proto: Proto, name: str | None = None):
         self.proto = proto
-        self.h_file, self.c_file, self.fuzz_file = file_names(proto.name, name)
+        self.h_file, self.core_file, self.c_file, self.fuzz_file = file_names(proto.name, name)
         self.p = proto.name.lower()
         self.P = proto.name.upper()
         ops = [op for st in proto.structs for op in st.ops]
@@ -280,9 +281,89 @@ class Emitter:
             sig(f"bool {s}_iter_next", [f"struct {s}_iter *it", f"struct {s} *out"], ";"),
             ""])
 
+    # ---- core header ---------------------------------------------------------
+
+    def core_header(self) -> tuple[str, set[str]]:
+        """The core header, and the primitives it defines."""
+        guard, src = f"{self.P}_CORE_H", self.proto.source
+        body = []
+        for st in self.proto.structs:
+            kind = "message" if st.is_message else "struct"
+            body += [rule(f"{kind} {st.schema_name}"), "", self.core_struct(st)]
+            if st.is_list_elem:
+                body += [rule(f"{st.schema_name}[..]"), "", self.core_list(st)]
+        body = "\n".join(body)
+        used = self.used(body, set())
+        out = [f"/* Generated from {src} -- do not edit.",
+               " *",
+               f" * The decode layer under {self.c_file}: views are offsets into the buffer",
+               " * rather than pointers. It is not a stable API and may change in any pktc",
+               " * release. A BPF program can include it directly: built for BPF, every",
+               f" * read is masked to {self.P}_CAP, a power of two the program may define first",
+               f" * (default 2048). The buffer must hold {self.P}_CAP bytes, and longer",
+               " * messages are rejected.",
+               " */",
+               f"#ifndef {guard}", f"#define {guard}", "",
+               f'#include "{self.h_file}"', "",
+               self.t(H_CORE_MACROS),
+               rule("wire primitives"), "", self.t(C_RD_CURSOR)]
+        if self.core:
+            out.append(self.t(C_SPAN))
+        out += [texts for k, texts in self.primitive_texts() if k in used]
+        out += [body, "#endif"]
+        return "\n".join(out).rstrip("\n") + "\n", used
+
+    def core_struct(self, st: StructDecl) -> str:
+        p, P, s = self.p, self.P, f"{self.p}_{st.name}"
+        out = [self.h_struct(st, core=True)] if st.name in self.core else []
+        for op in st.ops:
+            if isinstance(op, Dispatch):
+                out.append(self.core_dispatch(st, op))
+        lines = []
+        for i, op in enumerate(st.ops):
+            lines += self.read(op, st, f"bits{i}")
+        out += [sig(f"{P}_INLINE bool {s}_read",
+                    [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
+                *finish(lines, f"{P}_CHECK", "    return true;"), "}", ""]
+        if st.is_message:
+            out.append(self.core_message(st))
+        return "\n".join(out)
+
+    def core_dispatch(self, st: StructDecl, d: Dispatch) -> str:
+        p = self.p
+        fn = f"{p}_{st.name}_{d.field}"
+        default = (f"return {p}_rd_rest(r, &out->{d.field}.unknown);" if d.fallback
+                   else "return false; /* unknown tag */")
+        return "\n".join([
+            sig(f"{self.P}_INLINE bool {fn}_read",
+                [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
+            f"    switch (out->{d.tag}) {{",
+            *self.cases(d, f"{p}_{{s}}_read(r, &out->{d.field}.{{m}})", default)])
+
+    def core_list(self, st: StructDecl) -> str:
+        p, s = self.p, f"{self.p}_{st.name}"
+        left = f"{p}_rd_left(r)" + (f" / {st.min_size}" if st.min_size > 1 else "")
+        return self.t(
+            C_LIST_READ, s=st.name, S=st.schema_name, elem=self.tname(st.name, True),
+            min=st.min_size, left=left,
+            list_read=sig(f"{self.P}_INLINE bool {s}_list_read",
+                          [f"struct {p}_rd *r", f"struct {p}_span *out"], " {"))
+
+    def core_message(self, st: StructDecl) -> str:
+        P, s = self.P, f"{self.p}_{st.name}"
+        decode_max = ""
+        if st.max_declared:
+            decode_max = (f"    if (len > {P}_{st.name.upper()}_MAX_SIZE)\n"
+                          f"        return {P}_INVALID;\n")
+        return self.t(
+            C_CORE_DECODE, s=s, S=st.schema_name, decode_max=decode_max,
+            decode=sig(f"{P}_INLINE {self.p}_status {s}_core_decode",
+                       [f"struct {self.tname(st.name, True)} *out", "const uint8_t *buf",
+                        "size_t len"], " {"))
+
     # ---- source --------------------------------------------------------------
 
-    def source(self) -> str:
+    def source(self, core_used: set[str]) -> str:
         body = []
         for st in self.proto.structs:
             kind = "message" if st.is_message else "struct"
@@ -290,43 +371,41 @@ class Emitter:
             if st.is_list_elem:
                 body += [rule(f"{st.schema_name}[..]"), "", self.c_list(st)]
         body = "\n".join(body)
+        used = self.used(body, core_used)
         out = [f"/* Generated from {self.proto.source} -- do not edit. */",
-               f'#include "{self.h_file}"', "", "#include <string.h>", "",
-               rule("wire primitives"), "", self.primitives(body), body]
+               f'#include "{self.core_file}"', "", "#include <string.h>", "",
+               rule("wire primitives"), "", self.t(C_WR_CURSOR),
+               *[text for k, text in self.primitive_texts() if k in used], body]
         return "\n".join(out).rstrip("\n") + "\n"
 
-    def primitives(self, body: str) -> str:
-        """The cursor types, plus every primitive the generated code calls."""
-        texts = {k: self.t(v) for k, v in PRIMITIVES}
+    def primitive_texts(self) -> list[tuple[str, str]]:
+        return [(k, self.t(v)) for k, v in PRIMITIVES]
+
+    def used(self, body: str, have: set[str]) -> set[str]:
+        """Every primitive body calls, directly or through other primitives,
+        except those in have (already emitted in the core header)."""
+        texts = dict(self.primitive_texts())
         def called(k: str, text: str) -> bool:
             return f"{self.P if k.isupper() else self.p}_{k}(" in text
         used, changed = set(), True
         while changed:  # primitives call each other: repeat until nothing new
             search = body + "".join(texts[k] for k in used)
-            new = {k for k in texts if k not in used and called(k, search)}
+            new = {k for k in texts if k not in used and k not in have and called(k, search)}
             used |= new
             changed = bool(new)
-        cursors = [self.t(C_CURSORS)] + ([self.t(C_SPAN)] if self.core else [])
-        return "\n".join(cursors + [texts[k] for k, _ in PRIMITIVES if k in used])
+        return used
 
     def c_struct(self, st: StructDecl) -> str:
         p, P, s = self.p, self.P, f"{self.p}_{st.name}"
-        out = [self.h_struct(st, core=True)] if st.name in self.core else []
-        for op in st.ops:
-            if isinstance(op, Dispatch):
-                out.append(self.c_dispatch(st, op))
-
-        lines = []
-        for i, op in enumerate(st.ops):
-            lines += self.read(op, st, f"bits{i}")
-        out += [sig(f"static bool {s}_read",
-                    [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
-                *finish(lines, f"{P}_CHECK", "    return true;"), "}", ""]
+        out = []
         if st.name in self.core:
             out += [sig(f"static void {s}_view",
                         ["const uint8_t *base", f"const struct {s}_core *in",
                          f"struct {s} *out"], " {"),
                     *self.view_body(st), "}", ""]
+        for op in st.ops:
+            if isinstance(op, Dispatch):
+                out.append(self.c_dispatch(st, op))
 
         lines = []
         for op in st.ops:
@@ -561,43 +640,35 @@ class Emitter:
 
     # ---- switch, list and message functions ------------------------------------
 
+    def cases(self, d: Dispatch, call: str, default: str) -> list[str]:
+        enum = f"{self.P}_{d.enum.upper()}"
+        lines = []
+        for a in d.arms:
+            lines += [f"    case {enum}_{t}:" for t in a.tags]
+            lines.append(f"        return {call.format(m=a.member, s=a.struct)};")
+        return lines + ["    default:", f"        {default}", "    }", "}", ""]
+
     def c_dispatch(self, st: StructDecl, d: Dispatch) -> str:
         p, P = self.p, self.P
         s, fn = f"{p}_{st.name}", f"{p}_{st.name}_{d.field}"
-        enum = f"{P}_{d.enum.upper()}"
         u = f"{d.field}.unknown"
-
-        def cases(call: str, default: str) -> list[str]:
-            lines = []
-            for a in d.arms:
-                lines += [f"    case {enum}_{t}:" for t in a.tags]
-                lines.append(f"        return {call.format(m=a.member, s=a.struct)};")
-            return lines + ["    default:", f"        {default}", "    }", "}", ""]
-
         if d.fallback:
-            defaults = (f"return {p}_rd_rest(r, &out->{u});",
-                        f"return {p}_wr_raw(w, in->{u}.ptr, in->{u}.len);",
+            defaults = (f"return {p}_wr_raw(w, in->{u}.ptr, in->{u}.len);",
                         f"return in->{u}.len;")
         else:
-            defaults = ("return false; /* unknown tag */",
-                        f"return {P}_INVALID; /* unknown tag */",
+            defaults = (f"return {P}_INVALID; /* unknown tag */",
                         "return 0; /* unknown tag: encode fails */")
         return "\n".join([
-            sig(f"static bool {fn}_read",
-                [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
-            f"    switch (out->{d.tag}) {{",
-            *cases(f"{p}_{{s}}_read(r, &out->{d.field}.{{m}})", defaults[0]),
             sig(f"static {p}_status {fn}_write", [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
             f"    switch (in->{d.tag}) {{",
-            *cases(f"{p}_{{s}}_write(w, &in->{d.field}.{{m}})", defaults[1]),
+            *self.cases(d, f"{p}_{{s}}_write(w, &in->{d.field}.{{m}})", defaults[0]),
             sig(f"static size_t {fn}_size", [f"const struct {s} *in"], " {"),
             f"    switch (in->{d.tag}) {{",
-            *cases(f"{p}_{{s}}_size(&in->{d.field}.{{m}})", defaults[2]),
+            *self.cases(d, f"{p}_{{s}}_size(&in->{d.field}.{{m}})", defaults[1]),
         ])
 
     def c_list(self, st: StructDecl) -> str:
-        p, P, s = self.p, self.P, f"{self.p}_{st.name}"
-        left = f"{p}_rd_left(r)" + (f" / {st.min_size}" if st.min_size > 1 else "")
+        p, s = self.p, f"{self.p}_{st.name}"
         if st.name in self.core:
             next_read = "\n".join([f"    struct {s}_core core;",
                                    f"    if (!{s}_read(&r, &core))",
@@ -606,10 +677,7 @@ class Emitter:
         else:
             next_read = f"    if (!{s}_read(&r, out))\n        return false;"
         return self.t(
-            C_LIST, s=st.name, S=st.schema_name, elem=self.tname(st.name, True),
-            min=st.min_size, left=left, next_read=next_read,
-            list_read=sig(f"static bool {s}_list_read",
-                          [f"struct {p}_rd *r", f"struct {p}_span *out"], " {"),
+            C_LIST, s=st.name, S=st.schema_name, next_read=next_read,
             list_write=sig(f"static {p}_status {s}_list_write",
                            [f"struct {p}_wr *w", f"const struct {s}_list *in"], " {"),
             list_size=sig(f"static size_t {s}_list_size", [f"const struct {s}_list *in"], " {"),
@@ -619,33 +687,26 @@ class Emitter:
 
     def c_message(self, st: StructDecl) -> str:
         p, P, s = self.p, self.P, f"{self.p}_{st.name}"
-        decode_max = encode_max = ""
+        encode_max = ""
         if st.max_declared:
             m = f"{P}_{st.name.upper()}_MAX_SIZE"
-            decode_max = f"    if (len > {m})\n        return {P}_INVALID;\n"
             encode_max = f"    if ({s}_size(in) > {m})\n        return {P}_INVALID;\n"
         if st.name in self.core:
             decode_body = "\n".join([f"    struct {s}_core core;",
-                                     "    /* The message must account for every byte of the "
-                                     "input. */",
-                                     f"    if (!{s}_read(&r, &core) || r.off != r.end)",
-                                     f"        return {P}_INVALID;",
-                                     f"    {s}_view(buf, &core, out);"])
+                                     f"    {p}_status st = {s}_core_decode(&core, buf, len);",
+                                     f"    if (st == {P}_OK)",
+                                     f"        {s}_view(buf, &core, out);",
+                                     "    return st;"])
         else:
-            decode_body = "\n".join(["    /* The message must account for every byte of the "
-                                     "input. */",
-                                     f"    if (!{s}_read(&r, out) || r.off != r.end)",
-                                     f"        return {P}_INVALID;"])
+            decode_body = f"    return {s}_core_decode(out, buf, len);"
         return self.t(
-            C_MESSAGE, s=s, decode_max=decode_max, encode_max=encode_max,
-            decode_body=decode_body,
+            C_MESSAGE, s=s, encode_max=encode_max, decode_body=decode_body,
             decode=sig(f"{p}_status {s}_decode",
                        [f"struct {s} *out", "const uint8_t *buf", "size_t len"], " {"),
             encode=sig(f"{p}_status {s}_encode",
                        [f"const struct {s} *in", "uint8_t *buf", "size_t cap",
                         "size_t *written"], " {"),
             encoded_size=sig(f"size_t {s}_encoded_size", [f"const struct {s} *in"], " {"))
-
 
 class FuzzEmitter(Emitter):
     """A libFuzzer harness for the generated code (<proto>_fuzz.c).
@@ -919,9 +980,11 @@ class FuzzEmitter(Emitter):
                 "}", ""]
 
 
-def emit(proto: Proto, name: str | None = None) -> tuple[str, str]:
+def emit(proto: Proto, name: str | None = None) -> tuple[str, str, str]:
+    """(header, core header, source)."""
     e = Emitter(proto, name)
-    return e.header(), e.source()
+    core, used = e.core_header()
+    return e.header(), core, e.source(used)
 
 
 def emit_fuzz(proto: Proto, name: str | None = None) -> str:
@@ -1072,14 +1135,31 @@ H_CSTR_MACRO = """\
 #define ${P}_CSTR(s) { .ptr = (s), .len = sizeof(s) - 1 }
 """
 
-C_CURSORS = """\
+H_CORE_MACROS = """\
+#ifdef __bpf__
+#ifndef ${P}_CAP
+#define ${P}_CAP 2048
+#endif
+static_assert((${P}_CAP & (${P}_CAP - 1)) == 0,
+              "${P}_CAP must be a power of two");
+#define ${P}_INLINE static inline __attribute__((always_inline))
+#define ${P}_AT(off) ((off) & (${P}_CAP - 1))
+#else
+#define ${P}_INLINE static inline
+#define ${P}_AT(off) (off)
+#endif
+"""
+
+C_RD_CURSOR = """\
 /* Read cursor over buf[off, end). Every read checks bounds first. */
 struct ${p}_rd {
     const uint8_t *buf;
     size_t off;
     size_t end;
 };
+"""
 
+C_WR_CURSOR = """\
 /* Write cursor over [p, end). */
 struct ${p}_wr {
     uint8_t *p;
@@ -1098,50 +1178,56 @@ struct ${p}_span {
 # Emitted in this order, each only if the generated code calls it.
 PRIMITIVES = [
     ("rd_left", """\
-static size_t ${p}_rd_left(const struct ${p}_rd *r) {
+${P}_INLINE size_t ${p}_rd_left(const struct ${p}_rd *r) {
     return r->end - r->off;
 }
 """),
+    ("rd_at", """\
+/* The byte i past the cursor; callers check bounds first. */
+${P}_INLINE uint8_t ${p}_rd_at(const struct ${p}_rd *r, size_t i) {
+    return r->buf[${P}_AT(r->off + i)];
+}
+"""),
     ("rd_u8", """\
-static bool ${p}_rd_u8(struct ${p}_rd *r, uint8_t *v) {
+${P}_INLINE bool ${p}_rd_u8(struct ${p}_rd *r, uint8_t *v) {
     if (${p}_rd_left(r) < 1)
         return false;
-    *v = r->buf[r->off];
+    *v = ${p}_rd_at(r, 0);
     r->off += 1;
     return true;
 }
 """),
     ("rd_u16", """\
-static bool ${p}_rd_u16(struct ${p}_rd *r, uint16_t *v) {
+${P}_INLINE bool ${p}_rd_u16(struct ${p}_rd *r, uint16_t *v) {
     if (${p}_rd_left(r) < 2)
         return false;
-    *v = (uint16_t)((uint16_t)r->buf[r->off] << 8 | r->buf[r->off + 1]);
+    *v = (uint16_t)((uint16_t)${p}_rd_at(r, 0) << 8 | ${p}_rd_at(r, 1));
     r->off += 2;
     return true;
 }
 """),
     ("rd_u24", """\
-static bool ${p}_rd_u24(struct ${p}_rd *r, uint32_t *v) {
+${P}_INLINE bool ${p}_rd_u24(struct ${p}_rd *r, uint32_t *v) {
     if (${p}_rd_left(r) < 3)
         return false;
-    *v = (uint32_t)r->buf[r->off] << 16 | (uint32_t)r->buf[r->off + 1] << 8
-       | r->buf[r->off + 2];
+    *v = (uint32_t)${p}_rd_at(r, 0) << 16 | (uint32_t)${p}_rd_at(r, 1) << 8
+       | ${p}_rd_at(r, 2);
     r->off += 3;
     return true;
 }
 """),
     ("rd_u32", """\
-static bool ${p}_rd_u32(struct ${p}_rd *r, uint32_t *v) {
+${P}_INLINE bool ${p}_rd_u32(struct ${p}_rd *r, uint32_t *v) {
     if (${p}_rd_left(r) < 4)
         return false;
-    *v = (uint32_t)r->buf[r->off] << 24 | (uint32_t)r->buf[r->off + 1] << 16
-       | (uint32_t)r->buf[r->off + 2] << 8 | r->buf[r->off + 3];
+    *v = (uint32_t)${p}_rd_at(r, 0) << 24 | (uint32_t)${p}_rd_at(r, 1) << 16
+       | (uint32_t)${p}_rd_at(r, 2) << 8 | ${p}_rd_at(r, 3);
     r->off += 4;
     return true;
 }
 """),
     ("rd_skip", """\
-static bool ${p}_rd_skip(struct ${p}_rd *r, size_t n) {
+${P}_INLINE bool ${p}_rd_skip(struct ${p}_rd *r, size_t n) {
     if (${p}_rd_left(r) < n)
         return false;
     r->off += n;
@@ -1149,22 +1235,22 @@ static bool ${p}_rd_skip(struct ${p}_rd *r, size_t n) {
 }
 """),
     ("rd_raw", """\
-static bool ${p}_rd_raw(struct ${p}_rd *r, uint8_t *dst, size_t n) {
+${P}_INLINE bool ${p}_rd_raw(struct ${p}_rd *r, uint8_t *dst, size_t n) {
     if (${p}_rd_left(r) < n)
         return false;
     for (size_t i = 0; i < n; i++)
-        dst[i] = r->buf[r->off + i];
+        dst[i] = ${p}_rd_at(r, i);
     r->off += n;
     return true;
 }
 """),
     ("rd_cstr", """\
-static bool ${p}_rd_cstr(struct ${p}_rd *r, struct ${p}_span *v) {
-    for (size_t i = r->off; i < r->end; i++) {
-        if (r->buf[i] == 0) {
+${P}_INLINE bool ${p}_rd_cstr(struct ${p}_rd *r, struct ${p}_span *v) {
+    for (size_t i = 0; i < ${p}_rd_left(r); i++) {
+        if (${p}_rd_at(r, i) == 0) {
             v->off = r->off;
-            v->len = i - r->off;
-            r->off = i + 1;
+            v->len = i;
+            r->off += i + 1;
             return true;
         }
     }
@@ -1173,7 +1259,8 @@ static bool ${p}_rd_cstr(struct ${p}_rd *r, struct ${p}_span *v) {
 """),
     ("rd_sub", """\
 /* Splits the next n bytes off r into sub. */
-static bool ${p}_rd_sub(struct ${p}_rd *r, struct ${p}_rd *sub, size_t n) {
+${P}_INLINE bool ${p}_rd_sub(struct ${p}_rd *r, struct ${p}_rd *sub,
+                           size_t n) {
     if (${p}_rd_left(r) < n)
         return false;
     sub->buf = r->buf;
@@ -1184,7 +1271,7 @@ static bool ${p}_rd_sub(struct ${p}_rd *r, struct ${p}_rd *sub, size_t n) {
 }
 """),
     ("rd_rest", """\
-static bool ${p}_rd_rest(struct ${p}_rd *r, struct ${p}_span *v) {
+${P}_INLINE bool ${p}_rd_rest(struct ${p}_rd *r, struct ${p}_span *v) {
     v->off = r->off;
     v->len = ${p}_rd_left(r);
     r->off = r->end;
@@ -1192,7 +1279,8 @@ static bool ${p}_rd_rest(struct ${p}_rd *r, struct ${p}_span *v) {
 }
 """),
     ("rd_bytes", """\
-static bool ${p}_rd_bytes(struct ${p}_rd *r, struct ${p}_span *v, size_t n) {
+${P}_INLINE bool ${p}_rd_bytes(struct ${p}_rd *r, struct ${p}_span *v,
+                             size_t n) {
     if (${p}_rd_left(r) < n)
         return false;
     v->off = r->off;
@@ -1293,7 +1381,7 @@ static size_t ${p}_cstr_size(const struct ${p}_cstr *v) {
 """),
     ("sext", """\
 /* The low `bits` bits of v as a two's complement integer. */
-static int32_t ${p}_sext(uint32_t v, unsigned bits) {
+${P}_INLINE int32_t ${p}_sext(uint32_t v, unsigned bits) {
     uint32_t sign = (uint32_t)1 << (bits - 1);
     uint32_t mask = sign * 2 - 1;  /* wraps to all ones for 32 bits */
     return (v & sign) != 0 ? -(int32_t)(~v & mask) - 1 : (int32_t)(v & mask);
@@ -1301,7 +1389,7 @@ static int32_t ${p}_sext(uint32_t v, unsigned bits) {
 """),
     ("pad_len", """\
 /* Zero bytes that pad n bytes to a multiple of align. */
-static size_t ${p}_pad_len(size_t n, size_t align) {
+${P}_INLINE size_t ${p}_pad_len(size_t n, size_t align) {
     return (align - n % align) % align;
 }
 """),
@@ -1322,7 +1410,7 @@ static size_t ${p}_pad_len(size_t n, size_t align) {
 """),
 ]
 
-C_LIST = """\
+C_LIST_READ = """\
 /* Consumes the rest of r. Fails unless it is a whole number of ${S}s. */
 ${list_read}
     size_t start = r->off;
@@ -1334,7 +1422,9 @@ ${list_read}
     out->len = r->off - start;
     return r->off == r->end;
 }
+"""
 
+C_LIST = """\
 ${list_write}
     if (in->items != NULL) {
         for (size_t i = 0; i < in->count; i++)
@@ -1376,11 +1466,24 @@ ${next_read}
 }
 """
 
+C_CORE_DECODE = """\
+/* Decode one ${S}; views in *out are offsets into buf. */
+${decode}
+${decode_max}#ifdef __bpf__
+    if (len > ${P}_CAP)
+        return ${P}_INVALID;
+#endif
+    struct ${p}_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!${s}_read(&r, out) || r.off != r.end)
+        return ${P}_INVALID;
+    return ${P}_OK;
+}
+"""
+
 C_MESSAGE = """\
 ${decode}
-${decode_max}    struct ${p}_rd r = { buf, 0, len };
 ${decode_body}
-    return ${P}_OK;
 }
 
 ${encode}

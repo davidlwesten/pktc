@@ -1,59 +1,15 @@
 /* Generated from tftp.pkt -- do not edit. */
-#include "tftp_gen.h"
+#include "tftp_core.h"
 
 #include <string.h>
 
 /* ---- wire primitives ---------------------------------------------------- */
-
-/* Read cursor over buf[off, end). Every read checks bounds first. */
-struct tftp_rd {
-    const uint8_t *buf;
-    size_t off;
-    size_t end;
-};
 
 /* Write cursor over [p, end). */
 struct tftp_wr {
     uint8_t *p;
     uint8_t *end;
 };
-
-/* A view decoded from buf, as an offset into it and a length. */
-struct tftp_span {
-    size_t off;
-    size_t len;
-};
-
-static size_t tftp_rd_left(const struct tftp_rd *r) {
-    return r->end - r->off;
-}
-
-static bool tftp_rd_u16(struct tftp_rd *r, uint16_t *v) {
-    if (tftp_rd_left(r) < 2)
-        return false;
-    *v = (uint16_t)((uint16_t)r->buf[r->off] << 8 | r->buf[r->off + 1]);
-    r->off += 2;
-    return true;
-}
-
-static bool tftp_rd_cstr(struct tftp_rd *r, struct tftp_span *v) {
-    for (size_t i = r->off; i < r->end; i++) {
-        if (r->buf[i] == 0) {
-            v->off = r->off;
-            v->len = i - r->off;
-            r->off = i + 1;
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool tftp_rd_rest(struct tftp_rd *r, struct tftp_span *v) {
-    v->off = r->off;
-    v->len = tftp_rd_left(r);
-    r->off = r->end;
-    return true;
-}
 
 /* base + off, without adding to a null base. */
 static const uint8_t *tftp_ptr(const uint8_t *base, size_t off) {
@@ -97,12 +53,6 @@ static size_t tftp_cstr_size(const struct tftp_cstr *v) {
     return v->len + 1;
 }
 
-#define TFTP_CHECK(cond) \
-    do { \
-        if (!(cond)) \
-            return false; \
-    } while (0)
-
 #define TFTP_TRY(expr) \
     do { \
         tftp_status st_ = (expr); \
@@ -111,17 +61,6 @@ static size_t tftp_cstr_size(const struct tftp_cstr *v) {
     } while (0)
 
 /* ---- struct Option ------------------------------------------------------ */
-
-/* Option with offsets into the decoded buffer for views. */
-struct tftp_option_core {
-    struct tftp_span name;
-    struct tftp_span value;
-};
-
-static bool tftp_option_read(struct tftp_rd *r, struct tftp_option_core *out) {
-    TFTP_CHECK(tftp_rd_cstr(r, &out->name));
-    return tftp_rd_cstr(r, &out->value);
-}
 
 static void tftp_option_view(const uint8_t *base,
                              const struct tftp_option_core *in,
@@ -143,18 +82,6 @@ static size_t tftp_option_size(const struct tftp_option *in) {
 }
 
 /* ---- Option[..] --------------------------------------------------------- */
-
-/* Consumes the rest of r. Fails unless it is a whole number of Options. */
-static bool tftp_option_list_read(struct tftp_rd *r, struct tftp_span *out) {
-    size_t start = r->off;
-    struct tftp_option_core tmp;
-    /* Each Option takes at least 2 bytes, which bounds the loop. */
-    for (size_t n = tftp_rd_left(r) / 2; n != 0 && r->off != r->end; n--)
-        TFTP_CHECK(tftp_option_read(r, &tmp));
-    out->off = start;
-    out->len = r->off - start;
-    return r->off == r->end;
-}
 
 static tftp_status tftp_option_list_write(struct tftp_wr *w,
                                           const struct tftp_option_list *in) {
@@ -204,20 +131,6 @@ bool tftp_option_iter_next(struct tftp_option_iter *it,
 
 /* ---- struct Request ----------------------------------------------------- */
 
-/* Request with offsets into the decoded buffer for views. */
-struct tftp_request_core {
-    struct tftp_span filename;
-    struct tftp_span mode;
-    struct tftp_span options;
-};
-
-static bool tftp_request_read(struct tftp_rd *r,
-                              struct tftp_request_core *out) {
-    TFTP_CHECK(tftp_rd_cstr(r, &out->filename));
-    TFTP_CHECK(tftp_rd_cstr(r, &out->mode));
-    return tftp_option_list_read(r, &out->options);
-}
-
 static void tftp_request_view(const uint8_t *base,
                               const struct tftp_request_core *in,
                               struct tftp_request *out) {
@@ -246,17 +159,6 @@ static size_t tftp_request_size(const struct tftp_request *in) {
 
 /* ---- struct Data -------------------------------------------------------- */
 
-/* Data with offsets into the decoded buffer for views. */
-struct tftp_data_core {
-    uint16_t block;
-    struct tftp_span data;
-};
-
-static bool tftp_data_read(struct tftp_rd *r, struct tftp_data_core *out) {
-    TFTP_CHECK(tftp_rd_u16(r, &out->block));
-    return tftp_rd_rest(r, &out->data);
-}
-
 static void tftp_data_view(const uint8_t *base,
                            const struct tftp_data_core *in,
                            struct tftp_data *out) {
@@ -277,10 +179,6 @@ static size_t tftp_data_size(const struct tftp_data *in) {
 
 /* ---- struct Ack --------------------------------------------------------- */
 
-static bool tftp_ack_read(struct tftp_rd *r, struct tftp_ack *out) {
-    return tftp_rd_u16(r, &out->block);
-}
-
 static tftp_status tftp_ack_write(struct tftp_wr *w,
                                   const struct tftp_ack *in) {
     return tftp_wr_u16(w, in->block);
@@ -292,17 +190,6 @@ static size_t tftp_ack_size(const struct tftp_ack *in) {
 }
 
 /* ---- struct Error ------------------------------------------------------- */
-
-/* Error with offsets into the decoded buffer for views. */
-struct tftp_error_core {
-    uint16_t code;
-    struct tftp_span message;
-};
-
-static bool tftp_error_read(struct tftp_rd *r, struct tftp_error_core *out) {
-    TFTP_CHECK(tftp_rd_u16(r, &out->code));
-    return tftp_rd_cstr(r, &out->message);
-}
 
 static void tftp_error_view(const uint8_t *base,
                             const struct tftp_error_core *in,
@@ -324,15 +211,6 @@ static size_t tftp_error_size(const struct tftp_error *in) {
 
 /* ---- struct Oack -------------------------------------------------------- */
 
-/* Oack with offsets into the decoded buffer for views. */
-struct tftp_oack_core {
-    struct tftp_span options;
-};
-
-static bool tftp_oack_read(struct tftp_rd *r, struct tftp_oack_core *out) {
-    return tftp_option_list_read(r, &out->options);
-}
-
 static void tftp_oack_view(const uint8_t *base,
                            const struct tftp_oack_core *in,
                            struct tftp_oack *out) {
@@ -353,34 +231,29 @@ static size_t tftp_oack_size(const struct tftp_oack *in) {
 
 /* ---- message Packet ----------------------------------------------------- */
 
-/* Packet with offsets into the decoded buffer for views. */
-struct tftp_packet_core {
-    enum tftp_opcode opcode;  /* selects body */
-    union {
-        struct tftp_request_core request;  /* RRQ, WRQ */
-        struct tftp_data_core    data;     /* DATA */
-        struct tftp_ack          ack;      /* ACK */
-        struct tftp_error_core   error;    /* ERROR */
-        struct tftp_oack_core    oack;     /* OACK */
-    } body;
-};
-
-static bool tftp_packet_body_read(struct tftp_rd *r,
-                                  struct tftp_packet_core *out) {
-    switch (out->opcode) {
+static void tftp_packet_view(const uint8_t *base,
+                             const struct tftp_packet_core *in,
+                             struct tftp_packet *out) {
+    out->opcode = in->opcode;
+    switch (in->opcode) {
     case TFTP_OPCODE_RRQ:
     case TFTP_OPCODE_WRQ:
-        return tftp_request_read(r, &out->body.request);
+        tftp_request_view(base, &in->body.request, &out->body.request);
+        break;
     case TFTP_OPCODE_DATA:
-        return tftp_data_read(r, &out->body.data);
+        tftp_data_view(base, &in->body.data, &out->body.data);
+        break;
     case TFTP_OPCODE_ACK:
-        return tftp_ack_read(r, &out->body.ack);
+        out->body.ack = in->body.ack;
+        break;
     case TFTP_OPCODE_ERROR:
-        return tftp_error_read(r, &out->body.error);
+        tftp_error_view(base, &in->body.error, &out->body.error);
+        break;
     case TFTP_OPCODE_OACK:
-        return tftp_oack_read(r, &out->body.oack);
+        tftp_oack_view(base, &in->body.oack, &out->body.oack);
+        break;
     default:
-        return false; /* unknown tag */
+        break;
     }
 }
 
@@ -421,37 +294,6 @@ static size_t tftp_packet_body_size(const struct tftp_packet *in) {
     }
 }
 
-static bool tftp_packet_read(struct tftp_rd *r, struct tftp_packet_core *out) {
-    TFTP_CHECK(tftp_rd_u16(r, &out->opcode));
-    return tftp_packet_body_read(r, out);
-}
-
-static void tftp_packet_view(const uint8_t *base,
-                             const struct tftp_packet_core *in,
-                             struct tftp_packet *out) {
-    out->opcode = in->opcode;
-    switch (in->opcode) {
-    case TFTP_OPCODE_RRQ:
-    case TFTP_OPCODE_WRQ:
-        tftp_request_view(base, &in->body.request, &out->body.request);
-        break;
-    case TFTP_OPCODE_DATA:
-        tftp_data_view(base, &in->body.data, &out->body.data);
-        break;
-    case TFTP_OPCODE_ACK:
-        out->body.ack = in->body.ack;
-        break;
-    case TFTP_OPCODE_ERROR:
-        tftp_error_view(base, &in->body.error, &out->body.error);
-        break;
-    case TFTP_OPCODE_OACK:
-        tftp_oack_view(base, &in->body.oack, &out->body.oack);
-        break;
-    default:
-        break;
-    }
-}
-
 static tftp_status tftp_packet_write(struct tftp_wr *w,
                                      const struct tftp_packet *in) {
     TFTP_TRY(tftp_wr_u16(w, in->opcode));
@@ -464,13 +306,11 @@ static size_t tftp_packet_size(const struct tftp_packet *in) {
 
 tftp_status tftp_packet_decode(struct tftp_packet *out, const uint8_t *buf,
                                size_t len) {
-    struct tftp_rd r = { buf, 0, len };
     struct tftp_packet_core core;
-    /* The message must account for every byte of the input. */
-    if (!tftp_packet_read(&r, &core) || r.off != r.end)
-        return TFTP_INVALID;
-    tftp_packet_view(buf, &core, out);
-    return TFTP_OK;
+    tftp_status st = tftp_packet_core_decode(&core, buf, len);
+    if (st == TFTP_OK)
+        tftp_packet_view(buf, &core, out);
+    return st;
 }
 
 tftp_status tftp_packet_encode(const struct tftp_packet *in, uint8_t *buf,

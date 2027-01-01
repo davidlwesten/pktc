@@ -70,7 +70,9 @@ struct Attribute {
 }
 ```
 
-`pktc examples/stun/stun.pkt` writes `stun_gen.h` and `stun_gen.c`.
+`pktc examples/stun/stun.pkt` writes `stun_gen.h`, `stun_core.h` and
+`stun_gen.c`. `stun_core.h` is the decode layer `stun_gen.c` is built on,
+which a BPF program can also include directly.
 Using them:
 
 ```c
@@ -144,9 +146,9 @@ and Homebrew's LLVM on macOS. GCC 13 is not supported: it does not accept
 ## Usage
 
 ```sh
-pktc my.pkt                   # writes <protocol>_gen.h and <protocol>_gen.c
+pktc my.pkt                   # writes <protocol>_gen.h, _core.h and _gen.c
 pktc my.pkt -o out/ --fuzz    # into out/, plus a libFuzzer harness
-pktc my.pkt --name wire       # writes wire.h and wire.c instead
+pktc my.pkt --name wire       # writes wire.h, wire_core.h and wire.c instead
 pktc --version
 ```
 

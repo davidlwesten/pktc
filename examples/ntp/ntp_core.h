@@ -1,0 +1,269 @@
+/* Generated from ntp.pkt -- do not edit.
+ *
+ * The decode layer under ntp_gen.c: views are offsets into the buffer
+ * rather than pointers. It is not a stable API and may change in any pktc
+ * release. A BPF program can include it directly: built for BPF, every
+ * read is masked to NTP_CAP, a power of two the program may define first
+ * (default 2048). The buffer must hold NTP_CAP bytes, and longer
+ * messages are rejected.
+ */
+#ifndef NTP_CORE_H
+#define NTP_CORE_H
+
+#include "ntp_gen.h"
+
+#ifdef __bpf__
+#ifndef NTP_CAP
+#define NTP_CAP 2048
+#endif
+static_assert((NTP_CAP & (NTP_CAP - 1)) == 0,
+              "NTP_CAP must be a power of two");
+#define NTP_INLINE static inline __attribute__((always_inline))
+#define NTP_AT(off) ((off) & (NTP_CAP - 1))
+#else
+#define NTP_INLINE static inline
+#define NTP_AT(off) (off)
+#endif
+
+/* ---- wire primitives ---------------------------------------------------- */
+
+/* Read cursor over buf[off, end). Every read checks bounds first. */
+struct ntp_rd {
+    const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* A view decoded from buf, as an offset into it and a length. */
+struct ntp_span {
+    size_t off;
+    size_t len;
+};
+
+NTP_INLINE size_t ntp_rd_left(const struct ntp_rd *r) {
+    return r->end - r->off;
+}
+
+/* The byte i past the cursor; callers check bounds first. */
+NTP_INLINE uint8_t ntp_rd_at(const struct ntp_rd *r, size_t i) {
+    return r->buf[NTP_AT(r->off + i)];
+}
+
+NTP_INLINE bool ntp_rd_u8(struct ntp_rd *r, uint8_t *v) {
+    if (ntp_rd_left(r) < 1)
+        return false;
+    *v = ntp_rd_at(r, 0);
+    r->off += 1;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_u16(struct ntp_rd *r, uint16_t *v) {
+    if (ntp_rd_left(r) < 2)
+        return false;
+    *v = (uint16_t)((uint16_t)ntp_rd_at(r, 0) << 8 | ntp_rd_at(r, 1));
+    r->off += 2;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_u32(struct ntp_rd *r, uint32_t *v) {
+    if (ntp_rd_left(r) < 4)
+        return false;
+    *v = (uint32_t)ntp_rd_at(r, 0) << 24 | (uint32_t)ntp_rd_at(r, 1) << 16
+       | (uint32_t)ntp_rd_at(r, 2) << 8 | ntp_rd_at(r, 3);
+    r->off += 4;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_skip(struct ntp_rd *r, size_t n) {
+    if (ntp_rd_left(r) < n)
+        return false;
+    r->off += n;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_raw(struct ntp_rd *r, uint8_t *dst, size_t n) {
+    if (ntp_rd_left(r) < n)
+        return false;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = ntp_rd_at(r, i);
+    r->off += n;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_rest(struct ntp_rd *r, struct ntp_span *v) {
+    v->off = r->off;
+    v->len = ntp_rd_left(r);
+    r->off = r->end;
+    return true;
+}
+
+NTP_INLINE bool ntp_rd_bytes(struct ntp_rd *r, struct ntp_span *v,
+                             size_t n) {
+    if (ntp_rd_left(r) < n)
+        return false;
+    v->off = r->off;
+    v->len = n;
+    r->off += n;
+    return true;
+}
+
+/* The low `bits` bits of v as a two's complement integer. */
+NTP_INLINE int32_t ntp_sext(uint32_t v, unsigned bits) {
+    uint32_t sign = (uint32_t)1 << (bits - 1);
+    uint32_t mask = sign * 2 - 1;  /* wraps to all ones for 32 bits */
+    return (v & sign) != 0 ? -(int32_t)(~v & mask) - 1 : (int32_t)(v & mask);
+}
+
+/* Zero bytes that pad n bytes to a multiple of align. */
+NTP_INLINE size_t ntp_pad_len(size_t n, size_t align) {
+    return (align - n % align) % align;
+}
+
+#define NTP_CHECK(cond) \
+    do { \
+        if (!(cond)) \
+            return false; \
+    } while (0)
+
+/* ---- struct Short ------------------------------------------------------- */
+
+NTP_INLINE bool ntp_short_read(struct ntp_rd *r, struct ntp_short *out) {
+    NTP_CHECK(ntp_rd_u16(r, &out->seconds));
+    return ntp_rd_u16(r, &out->fraction);
+}
+
+/* ---- struct Timestamp --------------------------------------------------- */
+
+NTP_INLINE bool ntp_timestamp_read(struct ntp_rd *r,
+                                   struct ntp_timestamp *out) {
+    NTP_CHECK(ntp_rd_u32(r, &out->seconds));
+    return ntp_rd_u32(r, &out->fraction);
+}
+
+/* ---- struct Time -------------------------------------------------------- */
+
+/* Time with offsets into the decoded buffer for views. */
+struct ntp_time_core {
+    uint8_t stratum;
+    int8_t poll;
+    int8_t precision;
+    struct ntp_short root_delay;
+    struct ntp_short root_dispersion;
+    uint8_t reference_id[4];
+    struct ntp_timestamp reference;
+    struct ntp_timestamp origin;
+    struct ntp_timestamp receive;
+    struct ntp_timestamp transmit;
+    struct ntp_span extensions;
+};
+
+NTP_INLINE bool ntp_time_read(struct ntp_rd *r, struct ntp_time_core *out) {
+    NTP_CHECK(ntp_rd_u8(r, &out->stratum));
+    uint8_t bits1;
+    NTP_CHECK(ntp_rd_u8(r, &bits1));
+    out->poll = (int8_t)ntp_sext(bits1, 8);
+    uint8_t bits2;
+    NTP_CHECK(ntp_rd_u8(r, &bits2));
+    out->precision = (int8_t)ntp_sext(bits2, 8);
+    NTP_CHECK(ntp_short_read(r, &out->root_delay));
+    NTP_CHECK(ntp_short_read(r, &out->root_dispersion));
+    NTP_CHECK(ntp_rd_raw(r, out->reference_id, 4));
+    NTP_CHECK(ntp_timestamp_read(r, &out->reference));
+    NTP_CHECK(ntp_timestamp_read(r, &out->origin));
+    NTP_CHECK(ntp_timestamp_read(r, &out->receive));
+    NTP_CHECK(ntp_timestamp_read(r, &out->transmit));
+    return ntp_rd_rest(r, &out->extensions);
+}
+
+/* ---- struct Control ----------------------------------------------------- */
+
+/* Control with offsets into the decoded buffer for views. */
+struct ntp_control_core {
+    uint8_t response;
+    uint8_t error;
+    uint8_t more;
+    enum ntp_control_op opcode;
+    uint16_t sequence;
+    uint16_t status;
+    uint16_t association_id;
+    uint16_t offset;
+    struct ntp_span data;
+    struct ntp_span authenticator;
+};
+
+NTP_INLINE bool ntp_control_read(struct ntp_rd *r,
+                                 struct ntp_control_core *out) {
+    uint8_t bits0;
+    NTP_CHECK(ntp_rd_u8(r, &bits0));
+    out->response = (uint8_t)(bits0 >> 7);
+    out->error = (uint8_t)((bits0 >> 6) & 0x1);
+    out->more = (uint8_t)((bits0 >> 5) & 0x1);
+    out->opcode = (enum ntp_control_op)(bits0 & 0x1f);
+    NTP_CHECK(ntp_rd_u16(r, &out->sequence));
+    NTP_CHECK(ntp_rd_u16(r, &out->status));
+    NTP_CHECK(ntp_rd_u16(r, &out->association_id));
+    NTP_CHECK(ntp_rd_u16(r, &out->offset));
+    uint16_t data_len;
+    NTP_CHECK(ntp_rd_u16(r, &data_len));
+    NTP_CHECK(ntp_rd_bytes(r, &out->data, data_len));
+    NTP_CHECK(ntp_rd_skip(r, ntp_pad_len(data_len, 4)));
+    return ntp_rd_rest(r, &out->authenticator);
+}
+
+/* ---- message Packet ----------------------------------------------------- */
+
+/* Packet with offsets into the decoded buffer for views. */
+struct ntp_packet_core {
+    enum ntp_leap leap;
+    uint8_t version;
+    enum ntp_mode mode;  /* selects body */
+    union {
+        struct ntp_time_core    time;     /* SYMMETRIC_ACTIVE,
+                                             SYMMETRIC_PASSIVE, CLIENT, SERVER,
+                                             BROADCAST */
+        struct ntp_control_core control;  /* CONTROL */
+        struct ntp_span         unknown;  /* any other value */
+    } body;
+};
+
+NTP_INLINE bool ntp_packet_body_read(struct ntp_rd *r,
+                                     struct ntp_packet_core *out) {
+    switch (out->mode) {
+    case NTP_MODE_SYMMETRIC_ACTIVE:
+    case NTP_MODE_SYMMETRIC_PASSIVE:
+    case NTP_MODE_CLIENT:
+    case NTP_MODE_SERVER:
+    case NTP_MODE_BROADCAST:
+        return ntp_time_read(r, &out->body.time);
+    case NTP_MODE_CONTROL:
+        return ntp_control_read(r, &out->body.control);
+    default:
+        return ntp_rd_rest(r, &out->body.unknown);
+    }
+}
+
+NTP_INLINE bool ntp_packet_read(struct ntp_rd *r,
+                                struct ntp_packet_core *out) {
+    uint8_t bits0;
+    NTP_CHECK(ntp_rd_u8(r, &bits0));
+    out->leap = (enum ntp_leap)(bits0 >> 6);
+    out->version = (uint8_t)((bits0 >> 3) & 0x7);
+    out->mode = (enum ntp_mode)(bits0 & 0x7);
+    return ntp_packet_body_read(r, out);
+}
+
+/* Decode one Packet; views in *out are offsets into buf. */
+NTP_INLINE ntp_status ntp_packet_core_decode(struct ntp_packet_core *out,
+                                             const uint8_t *buf, size_t len) {
+#ifdef __bpf__
+    if (len > NTP_CAP)
+        return NTP_INVALID;
+#endif
+    struct ntp_rd r = { buf, 0, len };
+    /* The message must account for every byte of the input. */
+    if (!ntp_packet_read(&r, out) || r.off != r.end)
+        return NTP_INVALID;
+    return NTP_OK;
+}
+
+#endif

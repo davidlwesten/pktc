@@ -1,6 +1,7 @@
 """Generator tests. Run with: python3 -m unittest discover tests"""
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -11,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from check import check  # noqa: E402
-from emit import emit, emit_fuzz  # noqa: E402
+from emit import Emitter, emit, emit_fuzz  # noqa: E402
 from ir import lower  # noqa: E402
 import pktc  # noqa: E402
 from pktc import compile_schema  # noqa: E402
@@ -234,7 +235,7 @@ int main(void) {
 """
 
 
-def generate(text: str, source: str = "test.pkt") -> tuple[str, str]:
+def generate(text: str, source: str = "test.pkt") -> tuple[str, str, str]:
     s = parse(text)
     check(s)
     return emit(lower(s, source))
@@ -271,39 +272,43 @@ class Golden(unittest.TestCase):
 
 class Output(unittest.TestCase):
     def test_unused_struct_not_emitted(self):
-        h, c = generate(DEMO)
-        self.assertNotIn("unused", h + c)
+        h, core, c = generate(DEMO)
+        self.assertNotIn("unused", h + core + c)
 
     def test_shared_arm_member(self):
-        h, _ = generate(DEMO)
+        h, _, _ = generate(DEMO)
         self.assertIn("struct demo_echo echo;  /* PING, PONG, NOTE */", h)
 
     def test_only_used_primitives(self):
-        _, c = generate("protocol p; message M { a: u16; }")
-        self.assertIn("p_rd_u16", c)
-        for absent in ("rd_u8", "rd_u32", "rd_cstr", "rd_rest", "wr_raw", "cstr_size"):
-            self.assertNotIn(absent, c)
+        _, core, c = generate("protocol p; message M { a: u16; }")
+        self.assertIn("p_rd_u16", core)
+        self.assertIn("p_wr_u16", c)
+        for absent in ("rd_u8", "rd_u32", "rd_cstr", "rd_rest", "wr_raw", "cstr_size",
+                       "p_span", "_view"):
+            self.assertNotIn(absent, core + c)
+        # The source includes the core header and does not repeat its primitives.
+        self.assertNotIn("p_rd_u16(struct", c)
 
     def test_constexpr_constants(self):
-        h, _ = generate("protocol p; const PORT: u16 = 5351; const KEY: u32 = 0x2112A442;"
+        h, _, _ = generate("protocol p; const PORT: u16 = 5351; const KEY: u32 = 0x2112A442;"
                         " message M max 9 { n: u8; d: u8[n]; }")
         self.assertIn("constexpr uint16_t P_PORT = 5351;", h)
         self.assertIn("constexpr uint32_t P_KEY  = 0x2112A442;", h)  # as written
         self.assertIn("constexpr size_t P_M_MAX_SIZE = 9;", h)
-        h, _ = generate("protocol p; const A: u3 = 4; const LONG: u16 = 1; message M { a: u8; }")
+        h, _, _ = generate("protocol p; const A: u3 = 4; const LONG: u16 = 1; message M { a: u8; }")
         self.assertIn("constexpr uint8_t  P_A    = 4;\nconstexpr uint16_t P_LONG = 1;", h)
 
     def test_no_max_size_when_unbounded(self):
-        h, _ = generate(DEMO)
+        h, _, _ = generate(DEMO)
         self.assertIn("DEMO_HELLO_MIN_SIZE", h)
         self.assertNotIn("DEMO_HELLO_MAX_SIZE", h)
 
     def test_lines_fit(self):
         examples = [(ROOT / "examples" / p / f"{p}.pkt").read_text() for p in EXAMPLES]
         for text in (DEMO, BITS, *examples):
-            h, c = generate(text)
+            h, core, c = generate(text)
             f = fuzz_source(text)
-            long = [l for l in (h + c + f).splitlines() if len(l) > 79]
+            long = [l for l in (h + core + c + f).splitlines() if len(l) > 79]
             self.assertEqual(long, [])
 
     def test_strict_round_trip_only_without_reserved(self):
@@ -316,10 +321,13 @@ class Output(unittest.TestCase):
         s = parse(DEMO)
         check(s)
         proto = lower(s, "demo.pkt")
-        h, c = emit(proto)
-        named_h, named_c = emit(proto, "codec")
+        h, core, c = emit(proto)
+        named_h, named_core, named_c = emit(proto, "codec")
         self.assertEqual(named_h, h)
-        self.assertEqual(named_c, c.replace('#include "demo_gen.h"', '#include "codec.h"', 1))
+        self.assertEqual(named_core, core.replace("under demo_gen.c", "under codec.c", 1)
+                         .replace('#include "demo_gen.h"', '#include "codec.h"', 1))
+        self.assertEqual(named_c, c.replace('#include "demo_core.h"',
+                                            '#include "codec_core.h"', 1))
         f = emit_fuzz(proto, "codec")
         self.assertIn('#include "codec.h"', f)
         self.assertIn("codec_fuzz.c codec.c -o codec_fuzz", f)
@@ -343,7 +351,8 @@ class CommandLine(unittest.TestCase):
                             "--name", "stun_codec", "--fuzz")
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(sorted(p.name for p in pathlib.Path(tmp).iterdir()),
-                             ["stun_codec.c", "stun_codec.h", "stun_codec_fuzz.c"])
+                             ["stun_codec.c", "stun_codec.h", "stun_codec_core.h",
+                              "stun_codec_fuzz.c"])
 
     def test_bad_name(self):
         schema = str(ROOT / "examples/stun/stun.pkt")
@@ -369,7 +378,7 @@ class Package(unittest.TestCase):
                                   str(ROOT / "examples/stun/stun.pkt"), "-o", tmp, "--fuzz"],
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
-            for name in ("stun_gen.h", "stun_gen.c", "stun_fuzz.c"):
+            for name in ("stun_gen.h", "stun_core.h", "stun_gen.c", "stun_fuzz.c"):
                 self.assertEqual((d / name).read_text(),
                                  (ROOT / "examples/stun" / name).read_text(), name)
 
@@ -401,29 +410,32 @@ class Compiles(unittest.TestCase):
             return run.stdout
 
     def test_demo(self):
-        h, c = generate(DEMO, "demo.pkt")
-        out = self.build_and_run({"demo_gen.h": h, "demo_gen.c": c, "t.c": DEMO_TEST},
+        h, core, c = generate(DEMO, "demo.pkt")
+        out = self.build_and_run({"demo_gen.h": h, "demo_core.h": core, "demo_gen.c": c,
+                                  "t.c": DEMO_TEST},
                                  ["t.c", "demo_gen.c"])
         self.assertEqual(out.strip(), "ok")
 
     def test_bits(self):
-        h, c = generate(BITS, "bits.pkt")
-        out = self.build_and_run({"bits_gen.h": h, "bits_gen.c": c, "t.c": BITS_TEST},
+        h, core, c = generate(BITS, "bits.pkt")
+        out = self.build_and_run({"bits_gen.h": h, "bits_core.h": core, "bits_gen.c": c,
+                                  "t.c": BITS_TEST},
                                  ["t.c", "bits_gen.c"])
         self.assertEqual(out.strip(), "ok")
 
     def test_named(self):
         s = parse(DEMO)
         check(s)
-        h, c = emit(lower(s, "demo.pkt"), "demo_codec")
+        h, core, c = emit(lower(s, "demo.pkt"), "demo_codec")
         test = DEMO_TEST.replace('#include "demo_gen.h"', '#include "demo_codec.h"', 1)
-        out = self.build_and_run({"demo_codec.h": h, "demo_codec.c": c, "t.c": test},
+        out = self.build_and_run({"demo_codec.h": h, "demo_codec_core.h": core,
+                                  "demo_codec.c": c, "t.c": test},
                                  ["t.c", "demo_codec.c"])
         self.assertEqual(out.strip(), "ok")
 
     def run_example(self, proto: str):
         d = ROOT / "examples" / proto
-        names = (f"{proto}_gen.h", f"{proto}_gen.c", f"test_{proto}.c")
+        names = (f"{proto}_gen.h", f"{proto}_core.h", f"{proto}_gen.c", f"test_{proto}.c")
         files = {n: (d / n).read_text() for n in names}
         out = self.build_and_run(files, [f"test_{proto}.c", f"{proto}_gen.c"])
         self.assertEqual(out.strip(), "ok")
@@ -439,6 +451,56 @@ class Compiles(unittest.TestCase):
 
     def test_stun(self):
         self.run_example("stun")
+
+
+@unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'clang'} not available")
+class Bpf(unittest.TestCase):
+    """The core header must build for BPF with no calls out of the object
+    (libc, or the compiler's own memcpy and memset)."""
+
+    def bpf(self, name: str, text: str):
+        s = parse(text)
+        check(s)
+        proto = lower(s, f"{name}.pkt")
+        h, core, _ = emit(proto)
+        e = Emitter(proto)
+        probe = [f'#include "{name}_core.h"',
+                 "int probe(const uint8_t *buf, size_t len) {", "    int n = 0;"]
+        for st in proto.structs:
+            if st.is_message:
+                probe.append(f"    {{ struct {e.tname(st.name, True)} m; "
+                             f"n += {name}_{st.name}_core_decode(&m, buf, len); }}")
+        probe += ["    return n;", "}"]
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            (d / f"{name}_gen.h").write_text(h)
+            (d / f"{name}_core.h").write_text(core)
+            (d / "probe.c").write_text("\n".join(probe) + "\n")
+            build = subprocess.run([FUZZ_CC, "-std=c23", "-O2", "--target=bpf", "-Wall",
+                                    "-Wextra", "-Werror", "-S", "probe.c", "-o", "-"],
+                                   cwd=d, capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            asm = build.stdout
+            self.assertEqual(re.findall(r"call\s+[A-Za-z_]\w*", asm), [])
+            self.assertEqual(re.findall(r"\.globl\s+(\w+)", asm), ["probe"])
+
+    def test_tftp(self):
+        self.bpf("tftp", (ROOT / "examples/tftp/tftp.pkt").read_text())
+
+    def test_pcp(self):
+        self.bpf("pcp", (ROOT / "examples/pcp/pcp.pkt").read_text())
+
+    def test_ntp(self):
+        self.bpf("ntp", (ROOT / "examples/ntp/ntp.pkt").read_text())
+
+    def test_stun(self):
+        self.bpf("stun", (ROOT / "examples/stun/stun.pkt").read_text())
+
+    def test_demo(self):
+        self.bpf("demo", DEMO)
+
+    def test_bits(self):
+        self.bpf("bits", BITS)
 
 
 @unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'fuzzing'} not available")
@@ -467,8 +529,9 @@ class Fuzz(unittest.TestCase):
         s = parse(text)
         check(s)
         proto = lower(s, f"{name}.pkt")
-        h, c = emit(proto)
-        self.fuzz({f"{name}_gen.h": h, f"{name}_gen.c": c, f"{name}_fuzz.c": emit_fuzz(proto)},
+        h, core, c = emit(proto)
+        self.fuzz({f"{name}_gen.h": h, f"{name}_core.h": core, f"{name}_gen.c": c,
+                   f"{name}_fuzz.c": emit_fuzz(proto)},
                   f"{name}_fuzz.c", f"{name}_gen.c")
 
     def test_tftp(self):

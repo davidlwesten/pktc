@@ -1,10 +1,10 @@
-"""pktc: schema -> <proto>_gen.h + <proto>_gen.c (+ <proto>_fuzz.c).
+"""pktc: schema -> <proto>_gen.h, <proto>_core.h, <proto>_gen.c (+ <proto>_fuzz.c).
 
     python3 pktc.py SCHEMA [-o OUTDIR] [--name NAME] [--fuzz]
     python3 pktc.py --version
 
-OUTDIR defaults to the schema's directory. --name writes NAME.h and NAME.c
-(and NAME_fuzz.c) instead; C names still come from the protocol. --fuzz also
+OUTDIR defaults to the schema's directory. --name writes NAME.h, NAME_core.h
+and NAME.c (and NAME_fuzz.c) instead; C names still come from the protocol. --fuzz also
 writes a libFuzzer harness for the generated code.
 """
 import argparse
@@ -25,9 +25,9 @@ def compile_schema(path: pathlib.Path, fuzz: bool = False,
     s = parse(path.read_text())
     check(s)
     proto = lower(s, path.name)
-    h_file, c_file, fuzz_file = file_names(proto.name, name)
-    h, c = emit(proto, name)
-    files = {h_file: h, c_file: c}
+    h_file, core_file, c_file, fuzz_file = file_names(proto.name, name)
+    h, core, c = emit(proto, name)
+    files = {h_file: h, core_file: core, c_file: c}
     if fuzz:
         files[fuzz_file] = emit_fuzz(proto, name)
     return proto.name, files

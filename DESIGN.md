@@ -175,7 +175,7 @@ files are binary, so only desktop file associations are affected.
 ## Generated C
 
 `examples/<proto>/` holds generated code (`<proto>_gen.h`,
-`<proto>_gen.c`) next to its schema, tests and fuzz harness. The TFTP code
+`<proto>_core.h`, `<proto>_gen.c`) next to its schema, tests and fuzz harness. The TFTP code
 started as a hand-written target for the emitter.
 
 - **A `message` is anything decoded from a buffer of its own,** not only a
@@ -242,16 +242,24 @@ started as a hand-written target for the emitter.
   structs reachable from a message, so `-Wunused-function` stays quiet.
   The only library dependency is `<string.h>` (`memchr`, `memcpy`,
   `memset`), which C23 freestanding provides, and only encode uses it.
-- **Decode reads offsets, then makes pointers.** The read cursor is a
-  buffer, an offset and an end, checked as `end - off < n`. A struct
-  holding a view, directly or nested, gets a static `<struct>_core` twin
-  whose views are `<proto>_span` offsets and lengths; `_read` fills the
-  core struct, and `<struct>_view` turns its offsets into pointers for
-  the public struct. Structs without views are read into the public
-  struct directly. List loops stop after the remaining length divided by
-  the element's minimum size, so every loop has a bound. The core layer
-  is what the BPF roadmap item builds on; inlined, it costs nothing
-  measurable natively.
+- **Decode reads offsets, then makes pointers.** Decode lives in
+  `<proto>_core.h`, all `static inline`: the read cursor (a buffer, an
+  offset and an end, checked as `end - off < n`), the read primitives,
+  one `_read` per struct, and a `<message>_core_decode` entry point per
+  message. A struct holding a view, directly or nested, gets a
+  `<struct>_core` twin whose views are `<proto>_span` offsets and
+  lengths; structs without views are read into the public struct
+  directly. List loops stop after the remaining length divided by the
+  element's minimum size, so every loop has a bound. `_gen.c` includes
+  the core header and adds the friendly layer: `<struct>_view` turns
+  offsets into pointers for the public `_decode` and the iterators, and
+  all of encode. Inlined, the layering costs nothing measurable. The core
+  header is an implementation detail of `_gen.c`, outside the stable API
+  that 1.0 will promise, even though BPF programs may include it (see
+  the roadmap).
+  Built with `__bpf__` defined, its functions are forced inline, every
+  read is masked to `<P>_CAP` (a power of two, default 2048, that the
+  program may define), and longer messages are rejected.
 - **Encoding a variable-length payload copies it** into the output buffer.
   Scatter-gather output (header bytes plus pointers for `writev`) and a
   reserve-then-fill API are possible later additions.
@@ -286,7 +294,7 @@ started as a hand-written target for the emitter.
 ## Compiler pipeline
 
 ```
-schema text --parse--> AST --check--> IR --emit--> <proto>_gen.h + <proto>_gen.c
+schema text --parse--> AST --check--> IR --emit--> _gen.h + _core.h + _gen.c
 ```
 
 Written in Python (3.10 or later) with Lark, both build-time dependencies
@@ -371,12 +379,12 @@ site-packages; they would have to move into a `pktc/` package first.
    columns. Long schema comments wrap one field per line.
 
 `python3 pktc.py SCHEMA [-o OUTDIR] [--name NAME] [--fuzz]` runs all four
-stages and writes `<proto>_gen.h` and `<proto>_gen.c` (next to the schema
-by default). `--fuzz` also writes `<proto>_fuzz.c`, a libFuzzer harness
+stages and writes `<proto>_gen.h`, `<proto>_core.h` and `<proto>_gen.c`
+(next to the schema by default). `--fuzz` also writes `<proto>_fuzz.c`, a libFuzzer harness
 (see "Testing").
 
 **`--name NAME` renames the files, not the code:** it writes `NAME.h`,
-`NAME.c` and `NAME_fuzz.c`, and the generated `#include`s follow. The C
+`NAME_core.h`, `NAME.c` and `NAME_fuzz.c`, and the generated `#include`s follow. The C
 prefix still comes from `protocol`, and so does the include guard
 (`<PROTO>_GEN_H`), which stays unique per protocol whatever the file is
 called. File and C names are separate because a project embedding the
@@ -472,54 +480,51 @@ covered. Until then, 0.x releases may break any of them. Tag 1.0 when:
 - someone other than the author has written a schema with it.
 
 **BPF decoding.** A STUN server answering Binding requests from XDP
-needs a decoder that the kernel's verifier accepts. Today's output fails
-there for three reasons: the public functions are global, so the verifier
-checks each on its own and rejects the buffer pointers they take; it calls
-`memcpy`, `memset` and `memchr`, plus a `memset` that clang emits for
-struct initializers; and its `end - p` bounds checks prove nothing to the
-verifier. The grammar itself needs no restriction: the checker already
-rejects recursive structs, and every construct is a bounded read. The
-plan is to split decode into two layers:
-- *A core layer* decodes from a base and a length into views that are an
-  offset and a length. It checks bounds with an index cursor, bounds each
-  list loop by the remaining length divided by the element's minimum
-  size, and calls no libc. Three macros are the only difference between
-  the builds:
+needs a decoder that the kernel's verifier accepts. The original output
+failed there for three reasons: the public functions are global, so the
+verifier checks each on its own and rejects the buffer pointers they
+take; it called `memcpy`, `memset` and `memchr`; and its `end - p` bounds
+checks proved nothing to the verifier. The grammar itself needs no
+restriction: the checker already rejects recursive structs, and every
+construct is a bounded read. Decode is therefore split in two layers
+(see "Generated C"):
+- *The core layer*, `<proto>_core.h`, decodes from a buffer and a length
+  into views that are offsets and lengths, with an index cursor, bounded
+  list loops and no libc. A BPF program includes it directly. Macros are
+  the only difference between the builds:
 
   | Macro | BPF | Native |
   |---|---|---|
-  | Offset mask | `off & (CAP - 1)` | `off` |
-  | Inlining | `__always_inline` | `static inline` |
-  | Loop | `bpf_for` | `for` |
+  | Offset mask `<P>_AT` | `off & (<P>_CAP - 1)` | `off` |
+  | Inlining `<P>_INLINE` | `always_inline` | `static inline` |
 
-  In BPF the entry point clamps `len` to a power-of-two `CAP` and decodes
-  from a copy of the packet in a map buffer, not from the packet itself:
-  a masked offset into a map value is always in bounds, whereas reading
-  the packet at variable offsets depends on verifier rules that differ
-  between kernels. The copy also covers multi-buffer frames. Messages
-  longer than `CAP` are left to userspace. `bpf_for` is checked once per
-  loop body rather than once per iteration, which keeps nested lists and
-  `switch`es inside loops within the verifier's instruction budget.
-  Decoded structs that do not fit the 512-byte stack go in a per-CPU map.
-- *The friendly layer* is today's API: `_decode` with pointer views and
-  the list iterators, each calling the core and turning offsets into
-  pointers (`base + off`). Encode and `_encoded_size` stay as they are;
-  BPF gets an encoder only when an XDP program needs one.
+  A BPF program decodes from a copy of the packet in a map buffer of
+  `<P>_CAP` bytes, not from the packet itself: a masked offset into a map
+  value is always in bounds, whereas reading the packet at variable
+  offsets depends on verifier rules that differ between kernels. The
+  copy also covers multi-buffer frames. Messages longer than `<P>_CAP`
+  are rejected and left to userspace.
+- *The friendly layer*, `_gen.c`, is the public API: `_decode` with
+  pointer views and the list iterators, calling the core and turning
+  offsets into pointers, plus all of encode. BPF gets an encoder only
+  when an XDP program needs one.
 
-The cost is a second decoded type for each struct holding a view, plus
-generated conversion code. In return, one decoder carries all the logic,
-and native fuzzing exercises the same code that runs in the kernel.
 Steps:
-1. Done: core plus friendly decode, natively (see "Generated C"). Decode
-   is as fast as before with gcc and clang.
-2. `--bpf` output: the BPF macros, `CAP`, and a BPF entry point per
-   message. Tests compile it with `clang -target bpf` and check the
-   object has no external calls and no global functions other than the
-   caller's. Loading it needs root, so the verifier check stays with the
-   XDP program that uses it.
-3. Fuzz the core built with the BPF macros on the host (masking an
-   identity below `CAP`) against the friendly decoder: every input must
-   decode the same way, or be longer than `CAP`.
+1. Done: core plus friendly decode. Decode is as fast as before with gcc
+   and clang.
+2. Done: the core header, always generated, with the BPF macros. Tests
+   build every example's core decoders with `clang --target=bpf` and
+   check the object calls nothing outside itself and exports only the
+   caller's functions.
+3. Load it in the XDP program that uses it (this needs root, so it stays
+   there rather than in pktc's tests) and fix what the verifier rejects.
+   If list loops exceed its instruction budget, add a loop macro using
+   `bpf_for`, which the verifier checks once per loop body rather than
+   once per iteration. Decoded structs that do not fit the 512-byte stack
+   go in a per-CPU map.
+4. Fuzz the core built with the BPF macros on the host against the
+   friendly decoder: every input must decode the same way, or be longer
+   than `<P>_CAP`.
 
 **Smaller items:**
 - `INVALID` does not say which field failed, which makes bad packets
