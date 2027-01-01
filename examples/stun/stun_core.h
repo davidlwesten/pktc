@@ -5,7 +5,8 @@
  * release. A BPF program can include it directly: built for BPF, every
  * read is masked to STUN_CAP, a power of two the program may define first
  * (default 2048). The buffer must hold STUN_CAP bytes, and longer
- * messages are rejected.
+ * messages are rejected, as are lists of more than STUN_LIST_MAX elements
+ * (default 32), which keeps each loop within what the verifier explores.
  */
 #ifndef STUN_CORE_H
 #define STUN_CORE_H
@@ -18,11 +19,19 @@
 #endif
 static_assert((STUN_CAP & (STUN_CAP - 1)) == 0,
               "STUN_CAP must be a power of two");
+#ifndef STUN_LIST_MAX
+#define STUN_LIST_MAX 32
+#endif
 #define STUN_INLINE static inline __attribute__((always_inline))
 #define STUN_AT(off) ((off) & (STUN_CAP - 1))
+#define STUN_REPEAT(n) \
+    for (size_t stun_n_ = (n) < STUN_LIST_MAX ? (n) : STUN_LIST_MAX; \
+         stun_n_ != 0; stun_n_--)
 #else
 #define STUN_INLINE static inline
 #define STUN_AT(off) (off)
+#define STUN_REPEAT(n) \
+    for (size_t stun_n_ = (n); stun_n_ != 0; stun_n_--)
 #endif
 
 /* ---- wire primitives ---------------------------------------------------- */
@@ -164,8 +173,11 @@ STUN_INLINE bool stun_attribute_list_read(struct stun_rd *r,
     size_t start = r->off;
     struct stun_attribute_core tmp;
     /* Each Attribute takes at least 4 bytes, which bounds the loop. */
-    for (size_t n = stun_rd_left(r) / 4; n != 0 && r->off != r->end; n--)
+    STUN_REPEAT(stun_rd_left(r) / 4) {
+        if (r->off == r->end)
+            break;
         STUN_CHECK(stun_attribute_read(r, &tmp));
+    }
     out->off = start;
     out->len = r->off - start;
     return r->off == r->end;

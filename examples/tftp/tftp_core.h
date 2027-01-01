@@ -5,7 +5,8 @@
  * release. A BPF program can include it directly: built for BPF, every
  * read is masked to TFTP_CAP, a power of two the program may define first
  * (default 2048). The buffer must hold TFTP_CAP bytes, and longer
- * messages are rejected.
+ * messages are rejected, as are lists of more than TFTP_LIST_MAX elements
+ * (default 32), which keeps each loop within what the verifier explores.
  */
 #ifndef TFTP_CORE_H
 #define TFTP_CORE_H
@@ -18,11 +19,19 @@
 #endif
 static_assert((TFTP_CAP & (TFTP_CAP - 1)) == 0,
               "TFTP_CAP must be a power of two");
+#ifndef TFTP_LIST_MAX
+#define TFTP_LIST_MAX 32
+#endif
 #define TFTP_INLINE static inline __attribute__((always_inline))
 #define TFTP_AT(off) ((off) & (TFTP_CAP - 1))
+#define TFTP_REPEAT(n) \
+    for (size_t tftp_n_ = (n) < TFTP_LIST_MAX ? (n) : TFTP_LIST_MAX; \
+         tftp_n_ != 0; tftp_n_--)
 #else
 #define TFTP_INLINE static inline
 #define TFTP_AT(off) (off)
+#define TFTP_REPEAT(n) \
+    for (size_t tftp_n_ = (n); tftp_n_ != 0; tftp_n_--)
 #endif
 
 /* ---- wire primitives ---------------------------------------------------- */
@@ -104,8 +113,11 @@ TFTP_INLINE bool tftp_option_list_read(struct tftp_rd *r,
     size_t start = r->off;
     struct tftp_option_core tmp;
     /* Each Option takes at least 2 bytes, which bounds the loop. */
-    for (size_t n = tftp_rd_left(r) / 2; n != 0 && r->off != r->end; n--)
+    TFTP_REPEAT(tftp_rd_left(r) / 2) {
+        if (r->off == r->end)
+            break;
         TFTP_CHECK(tftp_option_read(r, &tmp));
+    }
     out->off = start;
     out->len = r->off - start;
     return r->off == r->end;

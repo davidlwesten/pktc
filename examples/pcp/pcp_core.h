@@ -5,7 +5,8 @@
  * release. A BPF program can include it directly: built for BPF, every
  * read is masked to PCP_CAP, a power of two the program may define first
  * (default 2048). The buffer must hold PCP_CAP bytes, and longer
- * messages are rejected.
+ * messages are rejected, as are lists of more than PCP_LIST_MAX elements
+ * (default 32), which keeps each loop within what the verifier explores.
  */
 #ifndef PCP_CORE_H
 #define PCP_CORE_H
@@ -18,11 +19,19 @@
 #endif
 static_assert((PCP_CAP & (PCP_CAP - 1)) == 0,
               "PCP_CAP must be a power of two");
+#ifndef PCP_LIST_MAX
+#define PCP_LIST_MAX 32
+#endif
 #define PCP_INLINE static inline __attribute__((always_inline))
 #define PCP_AT(off) ((off) & (PCP_CAP - 1))
+#define PCP_REPEAT(n) \
+    for (size_t pcp_n_ = (n) < PCP_LIST_MAX ? (n) : PCP_LIST_MAX; \
+         pcp_n_ != 0; pcp_n_--)
 #else
 #define PCP_INLINE static inline
 #define PCP_AT(off) (off)
+#define PCP_REPEAT(n) \
+    for (size_t pcp_n_ = (n); pcp_n_ != 0; pcp_n_--)
 #endif
 
 /* ---- wire primitives ---------------------------------------------------- */
@@ -143,8 +152,11 @@ PCP_INLINE bool pcp_option_list_read(struct pcp_rd *r, struct pcp_span *out) {
     size_t start = r->off;
     struct pcp_option_core tmp;
     /* Each Option takes at least 4 bytes, which bounds the loop. */
-    for (size_t n = pcp_rd_left(r) / 4; n != 0 && r->off != r->end; n--)
+    PCP_REPEAT(pcp_rd_left(r) / 4) {
+        if (r->off == r->end)
+            break;
         PCP_CHECK(pcp_option_read(r, &tmp));
+    }
     out->off = start;
     out->len = r->off - start;
     return r->off == r->end;

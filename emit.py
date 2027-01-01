@@ -301,7 +301,8 @@ class Emitter:
                " * release. A BPF program can include it directly: built for BPF, every",
                f" * read is masked to {self.P}_CAP, a power of two the program may define first",
                f" * (default 2048). The buffer must hold {self.P}_CAP bytes, and longer",
-               " * messages are rejected.",
+               f" * messages are rejected, as are lists of more than {self.P}_LIST_MAX elements",
+               " * (default 32), which keeps each loop within what the verifier explores.",
                " */",
                f"#ifndef {guard}", f"#define {guard}", "",
                f'#include "{self.h_file}"', "",
@@ -1142,11 +1143,19 @@ H_CORE_MACROS = """\
 #endif
 static_assert((${P}_CAP & (${P}_CAP - 1)) == 0,
               "${P}_CAP must be a power of two");
+#ifndef ${P}_LIST_MAX
+#define ${P}_LIST_MAX 32
+#endif
 #define ${P}_INLINE static inline __attribute__((always_inline))
 #define ${P}_AT(off) ((off) & (${P}_CAP - 1))
+#define ${P}_REPEAT(n) \\
+    for (size_t ${p}_n_ = (n) < ${P}_LIST_MAX ? (n) : ${P}_LIST_MAX; \\
+         ${p}_n_ != 0; ${p}_n_--)
 #else
 #define ${P}_INLINE static inline
 #define ${P}_AT(off) (off)
+#define ${P}_REPEAT(n) \\
+    for (size_t ${p}_n_ = (n); ${p}_n_ != 0; ${p}_n_--)
 #endif
 """
 
@@ -1416,8 +1425,11 @@ ${list_read}
     size_t start = r->off;
     struct ${elem} tmp;
     /* Each ${S} takes at least ${min} bytes, which bounds the loop. */
-    for (size_t n = ${left}; n != 0 && r->off != r->end; n--)
+    ${P}_REPEAT(${left}) {
+        if (r->off == r->end)
+            break;
         ${P}_CHECK(${p}_${s}_read(r, &tmp));
+    }
     out->off = start;
     out->len = r->off - start;
     return r->off == r->end;

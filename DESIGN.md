@@ -259,7 +259,8 @@ started as a hand-written target for the emitter.
   the roadmap).
   Built with `__bpf__` defined, its functions are forced inline, every
   read is masked to `<P>_CAP` (a power of two, default 2048, that the
-  program may define), and longer messages are rejected.
+  program may define), longer messages are rejected, and so are lists of
+  more than `<P>_LIST_MAX` elements (default 32).
 - **Encoding a variable-length payload copies it** into the output buffer.
   Scatter-gather output (header bytes plus pointers for `writev`) and a
   reserve-then-fill API are possible later additions.
@@ -497,13 +498,19 @@ construct is a bounded read. Decode is therefore split in two layers
   |---|---|---|
   | Offset mask `<P>_AT` | `off & (<P>_CAP - 1)` | `off` |
   | Inlining `<P>_INLINE` | `always_inline` | `static inline` |
+  | List loop `<P>_REPEAT` | at most `<P>_LIST_MAX` times | unbounded |
 
   A BPF program decodes from a copy of the packet in a map buffer of
   `<P>_CAP` bytes, not from the packet itself: a masked offset into a map
   value is always in bounds, whereas reading the packet at variable
   offsets depends on verifier rules that differ between kernels. The
   copy also covers multi-buffer frames. Messages longer than `<P>_CAP`
-  are rejected and left to userspace.
+  are rejected and left to userspace, as are lists of more than
+  `<P>_LIST_MAX` elements (default 32). The verifier walks a loop one
+  iteration at a time and the read offset differs in each, so a loop
+  bounded only by the message length exhausts its budget, with plain
+  `for` loops and with `bpf_repeat` alike; a small constant cap keeps it
+  to a few hundred instructions.
 - *The friendly layer*, `_gen.c`, is the public API: `_decode` with
   pointer views and the list iterators, calling the core and turning
   offsets into pointers, plus all of encode. BPF gets an encoder only
@@ -516,15 +523,16 @@ Steps:
    build every example's core decoders with `clang --target=bpf` and
    check the object calls nothing outside itself and exports only the
    caller's functions.
-3. Load it in the XDP program that uses it (this needs root, so it stays
-   there rather than in pktc's tests) and fix what the verifier rejects.
-   If list loops exceed its instruction budget, add a loop macro using
-   `bpf_for`, which the verifier checks once per loop body rather than
-   once per iteration. Decoded structs that do not fit the 512-byte stack
-   go in a per-CPU map.
+3. Done: the STUN decoder, loaded in an XDP program on kernel 7.3,
+   verifies at 160 instructions and decodes the RFC 5769 request. Loading
+   needs root, so this check stays with the XDP program rather than in
+   pktc's tests. Decoded structs that do not fit the 512-byte stack would
+   go in a per-CPU map; STUN's fit.
 4. Fuzz the core built with the BPF macros on the host against the
    friendly decoder: every input must decode the same way, or be longer
-   than `<P>_CAP`.
+   than `<P>_CAP`, or hold a list longer than `<P>_LIST_MAX`.
+5. A core iterator for lists, so a BPF program need not walk them with
+   the cursor and `_read` by hand.
 
 **Smaller items:**
 - `INVALID` does not say which field failed, which makes bad packets

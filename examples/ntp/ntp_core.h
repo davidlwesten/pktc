@@ -5,7 +5,8 @@
  * release. A BPF program can include it directly: built for BPF, every
  * read is masked to NTP_CAP, a power of two the program may define first
  * (default 2048). The buffer must hold NTP_CAP bytes, and longer
- * messages are rejected.
+ * messages are rejected, as are lists of more than NTP_LIST_MAX elements
+ * (default 32), which keeps each loop within what the verifier explores.
  */
 #ifndef NTP_CORE_H
 #define NTP_CORE_H
@@ -18,11 +19,19 @@
 #endif
 static_assert((NTP_CAP & (NTP_CAP - 1)) == 0,
               "NTP_CAP must be a power of two");
+#ifndef NTP_LIST_MAX
+#define NTP_LIST_MAX 32
+#endif
 #define NTP_INLINE static inline __attribute__((always_inline))
 #define NTP_AT(off) ((off) & (NTP_CAP - 1))
+#define NTP_REPEAT(n) \
+    for (size_t ntp_n_ = (n) < NTP_LIST_MAX ? (n) : NTP_LIST_MAX; \
+         ntp_n_ != 0; ntp_n_--)
 #else
 #define NTP_INLINE static inline
 #define NTP_AT(off) (off)
+#define NTP_REPEAT(n) \
+    for (size_t ntp_n_ = (n); ntp_n_ != 0; ntp_n_--)
 #endif
 
 /* ---- wire primitives ---------------------------------------------------- */
