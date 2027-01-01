@@ -241,7 +241,17 @@ started as a hand-written target for the emitter.
   the generated code calls are emitted (found by scanning it), and only
   structs reachable from a message, so `-Wunused-function` stays quiet.
   The only library dependency is `<string.h>` (`memchr`, `memcpy`,
-  `memset`), which C23 freestanding provides.
+  `memset`), which C23 freestanding provides, and only encode uses it.
+- **Decode reads offsets, then makes pointers.** The read cursor is a
+  buffer, an offset and an end, checked as `end - off < n`. A struct
+  holding a view, directly or nested, gets a static `<struct>_core` twin
+  whose views are `<proto>_span` offsets and lengths; `_read` fills the
+  core struct, and `<struct>_view` turns its offsets into pointers for
+  the public struct. Structs without views are read into the public
+  struct directly. List loops stop after the remaining length divided by
+  the element's minimum size, so every loop has a bound. The core layer
+  is what the BPF roadmap item builds on; inlined, it costs nothing
+  measurable natively.
 - **Encoding a variable-length payload copies it** into the output buffer.
   Scatter-gather output (header bytes plus pointers for `writev`) and a
   reserve-then-fill API are possible later additions.

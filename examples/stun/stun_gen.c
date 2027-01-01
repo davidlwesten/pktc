@@ -5,10 +5,11 @@
 
 /* ---- wire primitives ---------------------------------------------------- */
 
-/* Read cursor over [p, end). Every read checks bounds first. */
+/* Read cursor over buf[off, end). Every read checks bounds first. */
 struct stun_rd {
-    const uint8_t *p;
-    const uint8_t *end;
+    const uint8_t *buf;
+    size_t off;
+    size_t end;
 };
 
 /* Write cursor over [p, end). */
@@ -17,55 +18,63 @@ struct stun_wr {
     uint8_t *end;
 };
 
+/* A view decoded from buf, as an offset into it and a length. */
+struct stun_span {
+    size_t off;
+    size_t len;
+};
+
 static size_t stun_rd_left(const struct stun_rd *r) {
-    return (size_t)(r->end - r->p);
+    return r->end - r->off;
 }
 
 static bool stun_rd_u8(struct stun_rd *r, uint8_t *v) {
     if (stun_rd_left(r) < 1)
         return false;
-    *v = r->p[0];
-    r->p += 1;
+    *v = r->buf[r->off];
+    r->off += 1;
     return true;
 }
 
 static bool stun_rd_u16(struct stun_rd *r, uint16_t *v) {
     if (stun_rd_left(r) < 2)
         return false;
-    *v = (uint16_t)((uint16_t)r->p[0] << 8 | r->p[1]);
-    r->p += 2;
+    *v = (uint16_t)((uint16_t)r->buf[r->off] << 8 | r->buf[r->off + 1]);
+    r->off += 2;
     return true;
 }
 
 static bool stun_rd_u24(struct stun_rd *r, uint32_t *v) {
     if (stun_rd_left(r) < 3)
         return false;
-    *v = (uint32_t)r->p[0] << 16 | (uint32_t)r->p[1] << 8 | r->p[2];
-    r->p += 3;
+    *v = (uint32_t)r->buf[r->off] << 16 | (uint32_t)r->buf[r->off + 1] << 8
+       | r->buf[r->off + 2];
+    r->off += 3;
     return true;
 }
 
 static bool stun_rd_u32(struct stun_rd *r, uint32_t *v) {
     if (stun_rd_left(r) < 4)
         return false;
-    *v = (uint32_t)r->p[0] << 24 | (uint32_t)r->p[1] << 16
-       | (uint32_t)r->p[2] << 8 | r->p[3];
-    r->p += 4;
+    *v = (uint32_t)r->buf[r->off] << 24 | (uint32_t)r->buf[r->off + 1] << 16
+       | (uint32_t)r->buf[r->off + 2] << 8 | r->buf[r->off + 3];
+    r->off += 4;
     return true;
 }
 
 static bool stun_rd_skip(struct stun_rd *r, size_t n) {
     if (stun_rd_left(r) < n)
         return false;
-    r->p += n;
+    r->off += n;
     return true;
 }
 
 static bool stun_rd_raw(struct stun_rd *r, uint8_t *dst, size_t n) {
     if (stun_rd_left(r) < n)
         return false;
-    memcpy(dst, r->p, n);
-    r->p += n;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = r->buf[r->off + i];
+    r->off += n;
     return true;
 }
 
@@ -73,26 +82,32 @@ static bool stun_rd_raw(struct stun_rd *r, uint8_t *dst, size_t n) {
 static bool stun_rd_sub(struct stun_rd *r, struct stun_rd *sub, size_t n) {
     if (stun_rd_left(r) < n)
         return false;
-    sub->p = r->p;
-    sub->end = r->p + n;
-    r->p += n;
+    sub->buf = r->buf;
+    sub->off = r->off;
+    sub->end = r->off + n;
+    r->off += n;
     return true;
 }
 
-static bool stun_rd_rest(struct stun_rd *r, struct stun_bytes *v) {
-    v->ptr = r->p;
+static bool stun_rd_rest(struct stun_rd *r, struct stun_span *v) {
+    v->off = r->off;
     v->len = stun_rd_left(r);
-    r->p = r->end;
+    r->off = r->end;
     return true;
 }
 
-static bool stun_rd_bytes(struct stun_rd *r, struct stun_bytes *v, size_t n) {
+static bool stun_rd_bytes(struct stun_rd *r, struct stun_span *v, size_t n) {
     if (stun_rd_left(r) < n)
         return false;
-    v->ptr = r->p;
+    v->off = r->off;
     v->len = n;
-    r->p += n;
+    r->off += n;
     return true;
+}
+
+/* base + off, without adding to a null base. */
+static const uint8_t *stun_ptr(const uint8_t *base, size_t off) {
+    return off != 0 ? base + off : base;
 }
 
 static size_t stun_wr_left(const struct stun_wr *w) {
@@ -175,13 +190,27 @@ static size_t stun_pad_len(size_t n, size_t align) {
 
 /* ---- struct Attribute --------------------------------------------------- */
 
+/* Attribute with offsets into the decoded buffer for views. */
+struct stun_attribute_core {
+    enum stun_attribute_type type;
+    struct stun_span value;
+};
+
 static bool stun_attribute_read(struct stun_rd *r,
-                                struct stun_attribute *out) {
+                                struct stun_attribute_core *out) {
     STUN_CHECK(stun_rd_u16(r, &out->type));
     uint16_t value_len;
     STUN_CHECK(stun_rd_u16(r, &value_len));
     STUN_CHECK(stun_rd_bytes(r, &out->value, value_len));
     return stun_rd_skip(r, stun_pad_len(value_len, 4));
+}
+
+static void stun_attribute_view(const uint8_t *base,
+                                const struct stun_attribute_core *in,
+                                struct stun_attribute *out) {
+    out->type = in->type;
+    out->value.ptr = stun_ptr(base, in->value.off);
+    out->value.len = in->value.len;
 }
 
 static stun_status stun_attribute_write(struct stun_wr *w,
@@ -202,17 +231,15 @@ static size_t stun_attribute_size(const struct stun_attribute *in) {
 
 /* Consumes the rest of r. Fails unless it is a whole number of Attributes. */
 static bool stun_attribute_list_read(struct stun_rd *r,
-                                     struct stun_attribute_list *out) {
-    const uint8_t *start = r->p;
-    struct stun_attribute tmp;
-    while (r->p != r->end)
-        if (!stun_attribute_read(r, &tmp))
-            return false;
-    out->raw = start;
-    out->raw_len = (size_t)(r->p - start);
-    out->items = NULL;
-    out->count = 0;
-    return true;
+                                     struct stun_span *out) {
+    size_t start = r->off;
+    struct stun_attribute_core tmp;
+    /* Each Attribute takes at least 4 bytes, which bounds the loop. */
+    for (size_t n = stun_rd_left(r) / 4; n != 0 && r->off != r->end; n--)
+        STUN_CHECK(stun_attribute_read(r, &tmp));
+    out->off = start;
+    out->len = r->off - start;
+    return r->off == r->end;
 }
 
 static stun_status stun_attribute_list_write(
@@ -226,8 +253,8 @@ static stun_status stun_attribute_list_write(
         return STUN_OK;
     /* raw may have been filled in by hand: encode never emits bytes that
      * decode would reject. */
-    struct stun_rd r = { in->raw, in->raw + in->raw_len };
-    struct stun_attribute_list check;
+    struct stun_rd r = { in->raw, 0, in->raw_len };
+    struct stun_span check;
     if (!stun_attribute_list_read(&r, &check))
         return STUN_INVALID;
     return stun_wr_raw(w, in->raw, in->raw_len);
@@ -252,16 +279,26 @@ bool stun_attribute_iter_next(struct stun_attribute_iter *it,
                               struct stun_attribute *out) {
     if (it->pos == it->end)
         return false;
-    struct stun_rd r = { it->pos, it->end };
-    if (!stun_attribute_read(&r, out))
+    struct stun_rd r = { it->pos, 0, (size_t)(it->end - it->pos) };
+    struct stun_attribute_core core;
+    if (!stun_attribute_read(&r, &core))
         return false;
-    it->pos = r.p;
+    stun_attribute_view(it->pos, &core, out);
+    it->pos += r.off;
     return true;
 }
 
 /* ---- message Message ---------------------------------------------------- */
 
-static bool stun_message_read(struct stun_rd *r, struct stun_message *out) {
+/* Message with offsets into the decoded buffer for views. */
+struct stun_message_core {
+    enum stun_type type;
+    uint8_t transaction_id[12];
+    struct stun_span attributes;
+};
+
+static bool stun_message_read(struct stun_rd *r,
+                              struct stun_message_core *out) {
     uint16_t bits0;
     STUN_CHECK(stun_rd_u16(r, &bits0));
     STUN_CHECK((bits0 >> 14) == 0);
@@ -275,6 +312,18 @@ static bool stun_message_read(struct stun_rd *r, struct stun_message *out) {
     struct stun_rd attributes_r;
     STUN_CHECK(stun_rd_sub(r, &attributes_r, attributes_len));
     return stun_attribute_list_read(&attributes_r, &out->attributes);
+}
+
+static void stun_message_view(const uint8_t *base,
+                              const struct stun_message_core *in,
+                              struct stun_message *out) {
+    out->type = in->type;
+    for (size_t i = 0; i < 12; i++)
+        out->transaction_id[i] = in->transaction_id[i];
+    out->attributes.raw = stun_ptr(base, in->attributes.off);
+    out->attributes.raw_len = in->attributes.len;
+    out->attributes.items = NULL;
+    out->attributes.count = 0;
 }
 
 static stun_status stun_message_write(struct stun_wr *w,
@@ -297,10 +346,12 @@ static size_t stun_message_size(const struct stun_message *in) {
 
 stun_status stun_message_decode(struct stun_message *out, const uint8_t *buf,
                                 size_t len) {
-    struct stun_rd r = { buf, len != 0 ? buf + len : buf };
+    struct stun_rd r = { buf, 0, len };
+    struct stun_message_core core;
     /* The message must account for every byte of the input. */
-    if (!stun_message_read(&r, out) || r.p != r.end)
+    if (!stun_message_read(&r, &core) || r.off != r.end)
         return STUN_INVALID;
+    stun_message_view(buf, &core, out);
     return STUN_OK;
 }
 
@@ -406,9 +457,9 @@ static size_t stun_address_size(const struct stun_address *in) {
 
 stun_status stun_address_decode(struct stun_address *out, const uint8_t *buf,
                                 size_t len) {
-    struct stun_rd r = { buf, len != 0 ? buf + len : buf };
+    struct stun_rd r = { buf, 0, len };
     /* The message must account for every byte of the input. */
-    if (!stun_address_read(&r, out) || r.p != r.end)
+    if (!stun_address_read(&r, out) || r.off != r.end)
         return STUN_INVALID;
     return STUN_OK;
 }
@@ -427,13 +478,29 @@ size_t stun_address_encoded_size(const struct stun_address *in) {
 
 /* ---- message ErrorCode -------------------------------------------------- */
 
+/* ErrorCode with offsets into the decoded buffer for views. */
+struct stun_error_code_core {
+    uint8_t class;
+    uint8_t number;
+    struct stun_span reason;
+};
+
 static bool stun_error_code_read(struct stun_rd *r,
-                                 struct stun_error_code *out) {
+                                 struct stun_error_code_core *out) {
     uint32_t bits0;
     STUN_CHECK(stun_rd_u24(r, &bits0));
     out->class = (uint8_t)(bits0 & 0x7);
     STUN_CHECK(stun_rd_u8(r, &out->number));
     return stun_rd_rest(r, &out->reason);
+}
+
+static void stun_error_code_view(const uint8_t *base,
+                                 const struct stun_error_code_core *in,
+                                 struct stun_error_code *out) {
+    out->class = in->class;
+    out->number = in->number;
+    out->reason.ptr = stun_ptr(base, in->reason.off);
+    out->reason.len = in->reason.len;
 }
 
 static stun_status stun_error_code_write(struct stun_wr *w,
@@ -451,10 +518,12 @@ static size_t stun_error_code_size(const struct stun_error_code *in) {
 
 stun_status stun_error_code_decode(struct stun_error_code *out,
                                    const uint8_t *buf, size_t len) {
-    struct stun_rd r = { buf, len != 0 ? buf + len : buf };
+    struct stun_rd r = { buf, 0, len };
+    struct stun_error_code_core core;
     /* The message must account for every byte of the input. */
-    if (!stun_error_code_read(&r, out) || r.p != r.end)
+    if (!stun_error_code_read(&r, &core) || r.off != r.end)
         return STUN_INVALID;
+    stun_error_code_view(buf, &core, out);
     return STUN_OK;
 }
 
@@ -489,9 +558,9 @@ static size_t stun_fingerprint_size(const struct stun_fingerprint *in) {
 
 stun_status stun_fingerprint_decode(struct stun_fingerprint *out,
                                     const uint8_t *buf, size_t len) {
-    struct stun_rd r = { buf, len != 0 ? buf + len : buf };
+    struct stun_rd r = { buf, 0, len };
     /* The message must account for every byte of the input. */
-    if (!stun_fingerprint_read(&r, out) || r.p != r.end)
+    if (!stun_fingerprint_read(&r, out) || r.off != r.end)
         return STUN_INVALID;
     return STUN_OK;
 }
