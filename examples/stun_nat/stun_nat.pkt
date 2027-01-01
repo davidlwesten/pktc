@@ -1,0 +1,27 @@
+// NAT behavior discovery, RFC 5780: the attributes it adds to STUN.
+// RESPONSE-ORIGIN and OTHER-ADDRESS hold a STUN Address, decoded with the
+// base's own code.
+protocol stun_nat;
+extend "../stun/stun.pkt";
+
+extend enum AttributeType {
+    CHANGE_REQUEST = 0x0003, PADDING = 0x0026, RESPONSE_PORT = 0x0027,
+    RESPONSE_ORIGIN = 0x802B, OTHER_ADDRESS = 0x802C,
+}
+
+// Section 7.2: answer from the other address, the other port, or both.
+message ChangeRequest {
+    _: u29;
+    change_ip: u1;
+    change_port: u1;
+    _: u1;
+}
+
+// Section 7.5: send the answer to this port instead of the request's.
+message ResponsePort {
+    port: u16;
+    _: u16;
+}
+
+// Section 7.6: pads the request, and the answer to the same length.
+message Padding { bytes: u8[..]; }

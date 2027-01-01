@@ -332,9 +332,19 @@ class Emitter:
             self.sig(f"{p}_status {m}_encode",
                 [f"const struct {m} *in", "uint8_t *buf", "size_t cap", "size_t *written"], ";"),
             "",
-            f"/* Exact number of bytes {m}_encode will write, if it succeeds. */",
+            *self.wrap_comment(f"Exact number of bytes {m}_encode will write, if it succeeds."),
             self.sig(f"size_t {m}_encoded_size", [f"const struct {m} *in"], ";"),
             ""])
+
+    def wrap_comment(self, text: str) -> list[str]:
+        """A one-sentence comment, on two lines if it does not fit on one."""
+        one = f"/* {text} */"
+        if len(one) <= WIDTH:
+            return [one]
+        words = text.split(" ")
+        first = next(i for i in range(len(words), 0, -1)
+                     if len("/* " + " ".join(words[:i])) <= WIDTH)
+        return ["/* " + " ".join(words[:first]), " * " + " ".join(words[first:]) + " */"]
 
     def h_iter_api(self, st: StructDecl) -> str:
         s = f"{self.p}_{st.name}"
@@ -1044,7 +1054,8 @@ class FuzzEmitter(Emitter):
                     if op.fallback:
                         body.append(f"        walk_bytes(&v->{op.field}.unknown);")
                     body += ["        break;", "    }"]
-        return [f"static void walk_{st.name}(const struct {self.sname(st.name)} *v) {{",
+        return [self.sig(f"static void walk_{st.name}",
+                         [f"const struct {self.sname(st.name)} *v"], " {"),
                 *(body or ["    (void)v;"]), "}", ""]
 
     def exact(self, st: StructDecl) -> bool:
@@ -1072,8 +1083,15 @@ class FuzzEmitter(Emitter):
             return True
         return ok(st)
 
+    def encoded(self, msg: str, buf: str, more: list[str] = ()) -> str:
+        """The test that encoding msg into buf succeeds with size bytes,
+        and the further tests in more."""
+        return self.join_wrapped("    if (", [f"{self.m}_encode(&{msg}, {buf}, size, &n) != "
+                                            f"{self.P}_OK", "n != size", *more], " || ", ")")
+
     def decode_message(self, st: StructDecl, exact: bool) -> list[str]:
         p, P, m = self.p, self.P, f"{self.p}_{st.name}"
+        self.m = m
         if exact:
             comment = ["/* Decode then encode must give back the input exactly. */"]
             check = ["    if (memcmp(a, buf, size) != 0)",
@@ -1087,8 +1105,7 @@ class FuzzEmitter(Emitter):
             check = [f"    struct {m} again;",
                      f"    if ({m}_decode(&again, a, size) != {P}_OK)",
                      "        abort();",
-                     f"    if ({m}_encode(&again, b, size, &n) != {P}_OK || n != size ||",
-                     "        memcmp(a, b, size) != 0)",
+                     self.encoded("again", "b", ["memcmp(a, b, size) != 0"]),
                      "        abort();"]
         return [*comment,
                 f"static void decode_{st.name}(const uint8_t *buf, size_t size) {{",
@@ -1101,7 +1118,7 @@ class FuzzEmitter(Emitter):
                 "    uint8_t *a = malloc(size != 0 ? size : 1);",
                 "    uint8_t *b = malloc(size != 0 ? size : 1);",
                 "    size_t n = 0;",
-                f"    if ({m}_encode(&msg, a, size, &n) != {P}_OK || n != size)",
+                self.encoded("msg", "a"),
                 "        abort();",
                 "    if (size != 0 &&",
                 f"        {m}_encode(&msg, b, size - 1, &n) != {P}_NOSPACE)",
@@ -1159,7 +1176,8 @@ class FuzzEmitter(Emitter):
                              "    }"]
                 case Dispatch():
                     body += self.build_dispatch(op)
-        return [f"static void build_{st.name}(struct src *in, struct {self.sname(st.name)} *v) {{",
+        return [self.sig(f"static void build_{st.name}",
+                         ["struct src *in", f"struct {self.sname(st.name)} *v"], " {"),
                 *(body or ["    (void)in;", "    (void)v;"]), "}", ""]
 
     def build_dispatch(self, d: Dispatch) -> list[str]:
@@ -1188,6 +1206,7 @@ class FuzzEmitter(Emitter):
 
     def encode_message(self, st: StructDecl) -> list[str]:
         p, P, m = self.p, self.P, f"{self.p}_{st.name}"
+        self.m = m
         over_max = []
         if st.max_size is not None:  # a length field overflowed, or over a declared max
             over_max = [f"    if (size > {P}_{st.name.upper()}_MAX_SIZE) {{",
@@ -1207,13 +1226,12 @@ class FuzzEmitter(Emitter):
                 *over_max,
                 "    uint8_t *a = malloc(size != 0 ? size : 1);",
                 "    uint8_t *b = malloc(size != 0 ? size : 1);",
-                f"    if ({m}_encode(&msg, a, size, &n) != {P}_OK || n != size)",
+                self.encoded("msg", "a"),
                 "        abort();",
                 f"    struct {m} back;",
                 f"    if ({m}_decode(&back, a, size) != {P}_OK)",
                 "        abort();",
-                f"    if ({m}_encode(&back, b, size, &n) != {P}_OK || n != size ||",
-                "        memcmp(a, b, size) != 0)",
+                self.encoded("back", "b", ["memcmp(a, b, size) != 0"]),
                 "        abort();",
                 "    free(a);",
                 "    free(b);",

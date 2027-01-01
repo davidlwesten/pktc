@@ -18,7 +18,8 @@ generates C that decodes and encodes it:
   harness.
 
 It targets small, fixed protocols defined by RFCs. The examples are TFTP,
-PCP, NTP and STUN.
+PCP, NTP and STUN, and RFC 5780's attributes as a schema that extends
+STUN's (`extend "../stun/stun.pkt";`).
 
 ## Why another tool?
 

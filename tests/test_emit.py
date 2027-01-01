@@ -241,6 +241,19 @@ def generate(text: str, source: str = "test.pkt") -> tuple[str, str, str]:
     return emit(lower(s, source))
 
 
+def example_files(proto: str) -> dict[str, str]:
+    """An example's generated files, as they are committed, and its base's,
+    for an example that extends another."""
+    d = ROOT / "examples" / proto
+    files = {p.name: p.read_text() for p in d.iterdir() if p.suffix in (".h", ".c")}
+    base = re.search(r'^extend "\.\./(\w+)/', (d / f"{proto}.pkt").read_text(), re.M)
+    if base:
+        b = ROOT / "examples" / base[1]
+        files |= {p.name: p.read_text() for p in b.iterdir()
+                  if p.name.startswith(f"{base[1]}_")}
+    return files
+
+
 def fuzz_source(text: str, source: str = "test.pkt") -> str:
     s = parse(text)
     check(s)
@@ -268,6 +281,9 @@ class Golden(unittest.TestCase):
 
     def test_stun(self):
         self.check_example("stun")
+
+    def test_stun_nat(self):
+        self.check_example("stun_nat")
 
 
 class Output(unittest.TestCase):
@@ -311,6 +327,9 @@ class Output(unittest.TestCase):
             f = fuzz_source(text)
             long = [l for l in (h + core + c + f).splitlines() if len(l) > 79]
             self.assertEqual(long, [])
+        _, files = compile_schema(ROOT / "examples/stun_nat/stun_nat.pkt", fuzz=True)
+        long = [l for text in files.values() for l in text.splitlines() if len(l) > 79]
+        self.assertEqual(long, [])
 
     def test_strict_round_trip_only_without_reserved(self):
         self.assertIn("give back the input exactly", fuzz_source(DEMO))
@@ -453,10 +472,9 @@ class Compiles(unittest.TestCase):
         self.assertEqual(out.strip(), "ok")
 
     def run_example(self, proto: str):
-        d = ROOT / "examples" / proto
-        names = (f"{proto}_gen.h", f"{proto}_core.h", f"{proto}_gen.c", f"test_{proto}.c")
-        files = {n: (d / n).read_text() for n in names}
-        out = self.build_and_run(files, [f"test_{proto}.c", f"{proto}_gen.c"])
+        files = example_files(proto)
+        sources = [n for n in files if n.endswith("_gen.c") or n == f"test_{proto}.c"]
+        out = self.build_and_run(files, sources)
         self.assertEqual(out.strip(), "ok")
 
     def test_tftp(self):
@@ -471,6 +489,9 @@ class Compiles(unittest.TestCase):
     def test_stun(self):
         self.run_example("stun")
 
+    def test_stun_nat(self):
+        self.run_example("stun_nat")
+
 
 @unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'clang'} not available")
 class Bpf(unittest.TestCase):
@@ -482,6 +503,9 @@ class Bpf(unittest.TestCase):
         check(s)
         proto = lower(s, f"{name}.pkt")
         h, core, _ = emit(proto)
+        self.probe(name, proto, {f"{name}_gen.h": h, f"{name}_core.h": core})
+
+    def probe(self, name: str, proto, files: dict[str, str]):
         e = Emitter(proto)
         probe = [f'#include "{name}_core.h"',
                  "int probe(const uint8_t *buf, size_t len, uint8_t *out) {",
@@ -506,9 +530,9 @@ class Bpf(unittest.TestCase):
         probe += ["    return n + (int)w.off;", "}"]
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp)
-            (d / f"{name}_gen.h").write_text(h)
-            (d / f"{name}_core.h").write_text(core)
-            (d / "probe.c").write_text("\n".join(probe) + "\n")
+            for fname, text in files.items():
+                (d / fname).write_text(text)
+            (d / "probe.c").write_text(e.base_names("\n".join(probe) + "\n"))
             build = subprocess.run([FUZZ_CC, "-std=c23", "-O2", "--target=bpf",
                                     "-ffreestanding", "-Wall", "-Wextra", "-Werror",
                                     "-S", "probe.c", "-o", "-"],
@@ -529,6 +553,11 @@ class Bpf(unittest.TestCase):
 
     def test_stun(self):
         self.bpf("stun", (ROOT / "examples/stun/stun.pkt").read_text())
+
+    def test_stun_nat(self):
+        s = pktc.load(ROOT / "examples/stun_nat/stun_nat.pkt")
+        proto = lower(s, "stun_nat.pkt", lower(s.base, s.base_source))
+        self.probe("stun_nat", proto, example_files("stun_nat"))
 
     def test_demo(self):
         self.bpf("demo", DEMO)
@@ -715,6 +744,9 @@ class Fuzz(unittest.TestCase):
 
     def test_stun(self):
         self.fuzz_text("stun", (ROOT / "examples/stun/stun.pkt").read_text())
+
+    def test_stun_nat(self):
+        self.fuzz(example_files("stun_nat"), "stun_nat_fuzz.c", "stun_nat_gen.c")
 
     def test_demo(self):
         self.fuzz_text("demo", DEMO)

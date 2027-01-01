@@ -16,7 +16,9 @@ CFLAGS ?= -std=c23 -Wall -Wextra -pedantic -Werror
 SANITIZE = -g -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_SECONDS ?= 60
 
-EXAMPLES = tftp pcp ntp stun
+EXAMPLES = tftp pcp ntp stun stun_nat
+# An example that extends another builds against that one's code.
+BASE_stun_nat = stun
 SOURCES = pktc.py schema.py check.py ir.py emit.py
 BUILD ?= build
 PYZ ?= pktc.pyz
@@ -54,15 +56,18 @@ check: $(EXAMPLES:%=check-%)
 
 check-%:
 	mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(SANITIZE) examples/$*/test_$*.c examples/$*/$*_gen.c -o $(BUILD)/test_$*
+	$(CC) $(CFLAGS) $(SANITIZE) $(BASE_FLAGS) examples/$*/test_$*.c examples/$*/$*_gen.c \
+	    $(if $(BASE_$*),examples/$(BASE_$*)/$(BASE_$*)_gen.c) -o $(BUILD)/test_$*
 	$(BUILD)/test_$*
+
+BASE_FLAGS = $(if $(BASE_$*),-Iexamples/$(BASE_$*))
 
 fuzz: $(EXAMPLES:%=fuzz-%)
 
 # Crashes and the corpus go to $(BUILD)/fuzz-<proto>/.
 fuzz-%:
 	mkdir -p $(BUILD)/fuzz-$*/corpus
-	clang $(CFLAGS) -g -fsanitize=fuzzer,address,undefined \
+	clang $(CFLAGS) -g -fsanitize=fuzzer,address,undefined $(BASE_FLAGS) \
 	    examples/$*/$*_fuzz.c examples/$*/$*_gen.c -o $(BUILD)/fuzz-$*/fuzz
 	cd $(BUILD)/fuzz-$* && ./fuzz -max_total_time=$(FUZZ_SECONDS) -max_len=1200 corpus
 

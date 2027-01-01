@@ -464,7 +464,8 @@ bare file name; `-o` picks the directory.
 ## Status
 
 Version 0.1.0. The pipeline is complete, and four protocols compile from
-their schemas into tested, fuzzed C: TFTP, PCP, NTP and STUN.
+their schemas into tested, fuzzed C: TFTP, PCP, NTP and STUN. A fifth
+schema, RFC 5780's attributes, extends STUN's.
 
 The protocols came in that order, and each shaped the language:
 - **TFTP:** the first target. Its C was written by hand, then the emitter
@@ -474,6 +475,8 @@ The protocols came in that order, and each shaped the language:
   constants.
 - **NTP and STUN:** signed integers, `S[len]`, and field padding (which
   replaced `pad(n)`). Neither needed an escape hatch.
+- **STUN's RFC 5780 attributes:** `extend`, and the wrapping of long
+  names, which its `stun_nat_` prefix was the first to need.
 
 ## Roadmap
 
@@ -764,8 +767,11 @@ Steps:
    with no calls, and fuzzed; write an extension value into a base
    attribute with both writers on one cursor; and check that a changed
    base fails to compile.
-3. An `examples/stun-nat` schema extending `examples/stun`, tested native
-   and in the BPF probe with a base type (`Address`) and an added one.
+3. Done: `examples/stun_nat`, RFC 5780's attributes on `examples/stun`,
+   with C tests that build a request with both codecs' writers on one
+   cursor and write RESPONSE-ORIGIN with STUN's `Address`; golden, width,
+   BPF and fuzz tests; and `make check` and `make fuzz`, which build an
+   example against its base's code.
 4. The STUN server's RFC 5780 schema on libstun's `stun.pkt`.
 
 **Smaller items:**
