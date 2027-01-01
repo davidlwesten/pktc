@@ -388,7 +388,7 @@ site-packages; they would have to move into a `pktc/` package first.
    lengths are wrapped by one helper, so all output stays within 79
    columns. Long schema comments wrap one field per line.
 
-`python3 pktc.py SCHEMA [-o OUTDIR] [--name NAME] [--fuzz]` runs all four
+`python3 pktc.py SCHEMA [-I DIR]... [-o OUTDIR] [--name NAME] [--fuzz]` runs all four
 stages and writes `<proto>_gen.h`, `<proto>_core.h` and `<proto>_gen.c`
 (next to the schema by default). `--fuzz` also writes `<proto>_fuzz.c`, a libFuzzer harness
 (see "Testing").
@@ -689,8 +689,9 @@ that decodes STUN.
   }
   ```
 
-  `extend "file"` is resolved against `-I` directories, as a C include
-  is, so a build can point at the base project's source. The base's
+  `extend "file"` is looked up next to the schema, then in each `-I`
+  directory, as a quoted C include is, so a build can point at the base
+  project's source. The base's
   types, enums and constants are in scope by name (`Address` needs no
   copy); `endian` comes from the base and cannot be restated. One base
   per schema; an extension of an extension waits for a use.
@@ -730,8 +731,9 @@ that decodes STUN.
   base with enough extension values to want it, such as TURN's.
 
 Steps:
-1. `extend "file"`, `-I`, base names in scope, `extend enum`, and the
-   checker rules, with tests.
+1. Done: `extend "file"`, `-I`, base names in scope, `extend enum`, and
+   the checker rules, with tests. Errors in the base name its file. Until
+   step 2, compiling an extension stops after checking it.
 2. Generated extension files on the base's headers, and the schema hash
    in both.
 3. An `examples/stun-nat` schema extending `examples/stun`, tested native

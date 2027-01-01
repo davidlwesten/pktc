@@ -411,6 +411,67 @@ class Syntax(unittest.TestCase):
                           "unexpected '('")
 
 
+BASE = HEADER + """
+enum Kind : u8 { A = 1, B = 2 }
+struct Pair { a: u8; b: u8; }
+message M { kind: Kind; n: u8; body: u8[n]; }
+"""
+
+
+def extension_errors(text: str) -> list[tuple[int, str]]:
+    s = parse(text)
+    s.base = parse(BASE)
+    try:
+        check(s)
+    except SchemaError as e:
+        return e.errors
+    return []
+
+
+class Extend(unittest.TestCase):
+    def test_valid(self):
+        self.assertEqual(extension_errors("""protocol q;
+            extend "p.pkt";
+            extend enum Kind { C = 3 }
+            message N { kind: Kind; body: switch (kind) { C => Pair, _ => u8[..], }; }
+            """), [])
+
+    def test_only_enum_values(self):
+        self.assertEqual(extension_errors(
+            'protocol q;\nextend "p.pkt";\nextend enum Kind { C = 3 }\n'), [])
+
+    def test_base_names(self):
+        self.assertEqual(extension_errors("""protocol q;
+            extend "p.pkt";
+            struct Pair { x: u8; }
+            message N { m: M; k: Kind; }
+            """), [(3, "'Pair' is declared in the base"),
+                   (4, "N.m: M is a message and cannot be used as a type")])
+
+    def test_enum_values(self):
+        self.assertEqual(extension_errors("""protocol q;
+            extend "p.pkt";
+            extend enum Kind { A = 3, D = 2, E = 256, F = 4, G = 4 }
+            extend enum Other { X = 1 }
+            """), [(3, "enum Kind: D has the same value as B"),
+                   (3, "enum Kind: E = 256 does not fit in u8"),
+                   (3, "enum Kind: G has the same value as F"),
+                   (3, "enum Kind: variant A is already declared in the base"),
+                   (4, "extend enum Other: the base has no enum Other")])
+
+    def test_endian(self):
+        self.assertEqual(extension_errors('protocol q;\nendian big;\nextend "p.pkt";\n'),
+                         [(1, "an extension takes its endian from its base")])
+
+    def test_enum_ext_needs_base(self):
+        self.assertEqual(errors(HEADER + "message M { a: u8; }\nextend enum Kind { C = 3 }\n"),
+                         [(3, "'extend enum' needs a base: 'extend \"FILE\";'")])
+
+    def test_base_not_loaded(self):
+        self.assertEqual(errors('protocol q;\nextend "p.pkt";\nmessage M { a: u8; }\n'),
+                         [(2, "base 'p.pkt' was not loaded")])
+
+
 class Snake(unittest.TestCase):
     def test_snake(self):
         for name, want in [("Oack", "oack"), ("OptionAck", "option_ack"),

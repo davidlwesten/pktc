@@ -1,6 +1,6 @@
 """Semantic checks: AST -> list of errors. A schema that passes is safe to lower."""
 import re
-from schema import Schema, Struct, Field, Switch, Type
+from schema import Enum, Schema, Struct, Field, Switch, Type
 
 BYTE_INTS = {"u8": 1, "u16": 2, "u32": 4}   # allowed as array elements
 
@@ -63,8 +63,9 @@ def check(s: Schema) -> None:
 def size_bounds(s: Schema) -> dict[str, tuple[int, int | None]]:
     """(min, max) encoded size in bytes of every struct; max None = unbounded.
     Only valid for a schema that check() accepted."""
-    enums = {e.name: e for e in s.enums}
-    structs = {st.name: st for st in s.structs}
+    decls = [s.base, s] if s.base else [s]
+    enums = {e.name: e for d in decls for e in d.enums}
+    structs = {st.name: st for d in decls for st in d.structs}
     memo: dict[str, tuple[int, int | None]] = {}
 
     def add(a, b):
@@ -117,8 +118,9 @@ class _Checker:
     def __init__(self, s: Schema):
         self.s = s
         self.errors: list[tuple[int, str]] = []
-        self.enums = {}
-        self.structs = {}
+        # an extension sees its base's names; the base was checked on its own
+        self.enums = {e.name: e for e in s.base.enums} if s.base else {}
+        self.structs = {st.name: st for st in s.base.structs} if s.base else {}
         self._open: dict[str, bool] = {}
         self._views: dict[str, bool] = {}
 
@@ -131,6 +133,8 @@ class _Checker:
             self.const(c)
         for e in self.s.enums:
             self.enum(e)
+        for x in self.s.enum_exts:
+            self.enum_ext(x)
         for st in self.s.structs:
             self.struct(st)
         self.cycles()
@@ -145,16 +149,26 @@ class _Checker:
         s = self.s
         if not s.protocol:
             self.err(1, "missing 'protocol NAME;'")
-        if s.endian != "big":
+        if s.endian not in (None, "big"):
             self.err(1, f"endian {s.endian} is not supported")
+        if s.extends is not None and s.base is None:
+            self.err(s.extends_line, f"base '{s.extends}' was not loaded")
+        if s.base and s.endian is not None:
+            self.err(1, "an extension takes its endian from its base")
+        if s.enum_exts and s.extends is None:
+            self.err(s.enum_exts[0].line, "'extend enum' needs a base: 'extend \"FILE\";'")
+        base = s.base.enums + s.base.structs if s.base else []
         for d in [*s.enums, *s.structs]:
             if d.name == "cstr" or int_bits(d.name) is not None:
                 self.err(d.line, f"'{d.name}' is a built-in type")
+            elif any(b.name == d.name for b in base):
+                self.err(d.line, f"'{d.name}' is declared in the base")
             elif d.name in self.enums or d.name in self.structs:
                 self.err(d.line, f"'{d.name}' is declared twice")
             else:
                 (self.enums if d in s.enums else self.structs)[d.name] = d
-        if not any(st.is_message for st in s.structs):
+        # an extension may only add enum values, or only types
+        if s.base is None and not any(st.is_message for st in s.structs):
             self.err(1, "no message declared")
 
     def const(self, c) -> None:
@@ -179,6 +193,29 @@ class _Checker:
             if v.value in values:
                 self.err(v.line, f"enum {e.name}: {v.name} has the same value as {values[v.value]}")
             values.setdefault(v.value, v.name)
+
+    def enum_ext(self, x) -> None:
+        e = self.s.base.enums if self.s.base else []
+        e = next((b for b in e if b.name == x.name), None)
+        if e is None:
+            if self.s.base:
+                self.err(x.line, f"extend enum {x.name}: the base has no enum {x.name}")
+            return
+        bits = uint_bits(e.base)
+        names = {v.name: "the base" for v in e.variants}
+        values = {v.value: v.name for v in e.variants}
+        for v in x.variants:
+            if v.name in names:
+                self.err(v.line, f"enum {x.name}: variant {v.name} is already declared"
+                                 + (" in the base" if names[v.name] == "the base" else ""))
+            names.setdefault(v.name, "here")
+            if v.value >= 1 << bits:
+                self.err(v.line, f"enum {x.name}: {v.name} = {v.value} does not fit in {e.base}")
+            if v.value in values:
+                self.err(v.line, f"enum {x.name}: {v.name} has the same value as {values[v.value]}")
+            values.setdefault(v.value, v.name)
+        # the extension's own fields and switches see the added variants too
+        self.enums[x.name] = Enum(e.name, e.base, e.variants + x.variants, e.line)
 
     # ---- structs ---------------------------------------------------------
 
@@ -442,9 +479,9 @@ class _Checker:
                 self.err(line, f"{owner}: C name <proto>_{c} is also used by {types[c]}")
             types.setdefault(c, owner)
 
-        for d in [*self.enums.values(), *self.structs.values()]:
+        for d in [*self.s.enums, *self.s.structs]:
             claim(snake(d.name), d.name, d.line)
-        for st in self.structs.values():
+        for st in self.s.structs:
             for f in st.fields:
                 if isinstance(f, Field) and f.type.is_array and f.type.name in self.structs:
                     for suffix in ("_list", "_iter"):
@@ -460,10 +497,10 @@ class _Checker:
 
         for c in self.s.consts:
             claim_const(snake(c.name).upper(), f"const {c.name}", c.line)
-        for e in self.enums.values():
+        for e in [*self.s.enums, *self.s.enum_exts]:
             for v in e.variants:
                 claim_const(f"{snake(e.name)}_{snake(v.name)}".upper(), f"{e.name}.{v.name}", v.line)
-        for st in self.structs.values():
+        for st in self.s.structs:
             if st.is_message:
                 for suffix in ("_MIN_SIZE", "_MAX_SIZE"):
                     claim_const(snake(st.name).upper() + suffix, f"message {st.name}", st.line)

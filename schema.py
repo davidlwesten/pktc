@@ -6,6 +6,8 @@ GRAMMAR = r"""
 start: decl*
 
 ?decl: "protocol" NAME ";"                         -> protocol
+     | "extend" STRING ";"                         -> extend
+     | "extend" "enum" NAME "{" variants "}"       -> enum_ext
      | "endian" ENDIAN ";"                         -> endian
      | "const" NAME ":" NAME "=" INT ";"           -> const
      | "enum" NAME ":" NAME "{" variants "}"       -> enum
@@ -32,6 +34,7 @@ type: NAME                     -> scalar
     | NAME "[" ".." "]"        -> rest_array
 
 NAME: /[A-Za-z][A-Za-z0-9_]*/
+STRING: /"[^"\n]*"/
 INT: /0x[0-9a-fA-F]+|[0-9]+/
 
 %ignore /\s+/
@@ -88,6 +91,13 @@ class Enum:
     line: int = dc_field(default=0, repr=False, compare=False)
 
 @dataclass
+class EnumExt:
+    """`extend enum E { ... }`: variants added to the base's enum E."""
+    name: str
+    variants: list[Variant]
+    line: int = dc_field(default=0, repr=False, compare=False)
+
+@dataclass
 class Struct:
     name: str
     is_message: bool
@@ -105,10 +115,14 @@ class Const:
 @dataclass
 class Schema:
     protocol: str
-    endian: str
+    endian: str | None         # None: not stated, big
     enums: list[Enum]
     structs: list[Struct]
     consts: list[Const] = dc_field(default_factory=list)
+    extends: str | None = None  # `extend "file";`, as written
+    extends_line: int = 0
+    enum_exts: list[EnumExt] = dc_field(default_factory=list)
+    base: "Schema | None" = None  # set by load()
 
 class ToAst(Transformer):
     def NAME(self, t): return str(t)
@@ -116,6 +130,10 @@ class ToAst(Transformer):
     def WILD(self, t): return "_"
     def protocol(self, c): return ("protocol", c[0])
     def endian(self, c): return ("endian", str(c[0]))
+    @v_args(meta=True)
+    def extend(self, m, c): return ("extends", (str(c[0])[1:-1], m.line))
+    @v_args(meta=True)
+    def enum_ext(self, m, c): return EnumExt(c[0], c[1], m.line)
     @v_args(meta=True)
     def variant(self, m, c): return Variant(c[0], c[1], m.line)
     def variants(self, c): return c
@@ -141,11 +159,13 @@ class ToAst(Transformer):
     @v_args(meta=True)
     def switch(self, m, c): return Switch(c[0], c[1], c[2:], m.line)
     def start(self, decls):
-        s = Schema("", "big", [], [])
+        s = Schema("", None, [], [])
         for d in decls:
             if isinstance(d, Enum): s.enums.append(d)
+            elif isinstance(d, EnumExt): s.enum_exts.append(d)
             elif isinstance(d, Struct): s.structs.append(d)
             elif isinstance(d, Const): s.consts.append(d)
+            elif d[0] == "extends": s.extends, s.extends_line = d[1]
             else: setattr(s, d[0], d[1])
         return s
 

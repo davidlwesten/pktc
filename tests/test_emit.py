@@ -363,6 +363,24 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(run.returncode, 2, name)
             self.assertIn(error, run.stderr)
 
+    def test_extend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            (d / "base").mkdir()
+            (d / "base/p.pkt").write_text("protocol p;\nmessage M { a: u8; }\n")
+            (d / "q.pkt").write_text('protocol q;\nextend "p.pkt";\nmessage N { m: M; }\n')
+            (d / "r.pkt").write_text('protocol r;\nextend "q.pkt";\n')
+            run = self.pktc(str(d / "q.pkt"))
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("q.pkt:2: cannot find base 'p.pkt'", run.stderr)
+            run = self.pktc("-I", str(d / "base"), str(d / "q.pkt"))
+            self.assertIn("q.pkt:3: N.m: M is a message", run.stderr)
+            run = self.pktc("-I", str(d / "base"), str(d / "r.pkt"))
+            self.assertIn("q.pkt:3: N.m: M is a message", run.stderr)
+            (d / "q.pkt").write_text('protocol q;\nextend "p.pkt";\n')
+            run = self.pktc("-I", str(d / "base"), str(d / "r.pkt"))
+            self.assertIn("r.pkt:2: 'q.pkt' extends another schema", run.stderr)
+
 
 @unittest.skipUnless(HAVE_MAKE, "make not found")
 class Package(unittest.TestCase):
