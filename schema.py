@@ -123,6 +123,7 @@ class Schema:
     extends_line: int = 0
     enum_exts: list[EnumExt] = dc_field(default_factory=list)
     base: "Schema | None" = None  # set by load()
+    base_source: str = ""         # the base's file name, set by load()
 
 class ToAst(Transformer):
     def NAME(self, t): return str(t)

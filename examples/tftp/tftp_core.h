@@ -14,6 +14,9 @@
 
 #include "tftp_gen.h"
 
+/* Identifies this header, for schemas that extend this one. */
+constexpr uint64_t TFTP_SCHEMA_HASH = 0x8ca94121de12cc7b;
+
 #ifdef __bpf__
 #ifndef TFTP_CAP
 #define TFTP_CAP 2048

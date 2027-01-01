@@ -702,22 +702,47 @@ that decodes STUN.
   no separate `import` is needed until a schema wants types without
   being an extension.
 - *Generated C.* The extension's files include the base's `_gen.h` and
-  `_core.h` and use the base's cursors, spans, marks, `CAP`, `LIST_MAX`
-  and, for base types such as `Address`, its structs and functions. So
-  an extension writer takes the base's `struct stun_wire_wr`, and the
-  XDP answer writes RESPONSE-ORIGIN into the attribute that
-  `stun_wire_attribute_value_begin` opened. Its own names carry its own
-  prefix (`stund_wire_change_request_read`), and added enum values
-  become a separate C enum under that prefix, since C cannot add to
-  the base's. The base's `_core.h` emits only the primitives the base
-  uses, so the extension emits the ones it needs under its own prefix,
-  on the base's cursor types; they are a few lines each.
+  `_core.h` and use the base's status, views, cursors, spans, marks,
+  `CAP` and `LIST_MAX`, and the base's structs and core functions for
+  base types. So an extension writer takes the base's
+  `struct stun_wire_wr`, and the XDP answer writes RESPONSE-ORIGIN into
+  the attribute that `stun_wire_attribute_value_begin` opened. Its code
+  is generated as any schema's is, then the names of the runtime (status,
+  cursors, views, macros) and of every primitive the base's `_core.h`
+  has are changed to the base's before the code is laid out, so the
+  extension's signatures say what they take. pktc knows what the base
+  has because it generates the base's core header again, in memory, from
+  the base schema. What the base lacks, such as spans when no base struct
+  holds a view, or a primitive the base never calls, the extension
+  defines under its own prefix, on the base's types. Its own names carry
+  its own prefix (`stund_wire_change_request_read`). An added enum value is a constant
+  of the base's enum type under that prefix
+  (`constexpr enum stun_wire_attribute_type
+  STUND_WIRE_ATTRIBUTE_TYPE_CHANGE_REQUEST`), since C cannot add to an
+  enum, so it can be stored in the base's fields without a cast; a
+  switch over such an enum switches on its integer value, because the
+  added values are not the enum's enumerators.
+- *Base structs.* The base's size functions, views and list helpers are
+  static in its `_gen.c`, so an extension can use a base struct only if
+  its core reader and writer are all it needs: the base must generate
+  it (a base message reaches it), it must have a fixed size and no
+  views, and it cannot be a list element. The checker says so. Base
+  messages are used as themselves, not as fields: RESPONSE-ORIGIN's
+  value is an `Address`, decoded with the base's own function.
 - *Keeping the two in step.* The base schema and the base's generated
   headers must come from the same version of the base. A build gets
-  both from one checkout, which is what the `-I` lookup encourages; the
-  generated extension records the base schema's hash in a comment and a
-  `static_assert` against a `<BASE>_SCHEMA_HASH` the base's `_core.h`
-  defines, so a mismatch fails to compile instead of misreading.
+  both from one checkout, which is what the `-I` lookup encourages.
+  Every `_core.h` defines `<P>_SCHEMA_HASH`, 64 bits of SHA-256 over the
+  header's own text, without that line and the generated files' names.
+  An extension's `_core.h` has a `static_assert` that the base's hash is
+  the one pktc computed for the base's header when generating the
+  extension. So it fails to compile if that header came from another
+  version of the base schema or from a pktc that generates it
+  differently, and nothing else trips it: not a comment in the base
+  schema, a pktc release that leaves the header alone, or `--name`. A
+  version number could not do this, since the core header is internal
+  and may change in any release; nor could a commit ID, which an
+  installed `pktc.pyz` lacks and which misses uncommitted changes.
 - *Fuzzing.* `--fuzz` writes a harness for the extension's own
   messages, with the same packet and recipe checks. The base's recipe
   builders are static in the base's harness, so the extension's harness
@@ -734,8 +759,11 @@ Steps:
 1. Done: `extend "file"`, `-I`, base names in scope, `extend enum`, and
    the checker rules, with tests. Errors in the base name its file. Until
    step 2, compiling an extension stops after checking it.
-2. Generated extension files on the base's headers, and the schema hash
-   in both.
+2. Done: generated extension files on the base's headers, and the schema
+   hash. Tests build an extension natively with gcc and clang, for BPF
+   with no calls, and fuzzed; write an extension value into a base
+   attribute with both writers on one cursor; and check that a changed
+   base fails to compile.
 3. An `examples/stun-nat` schema extending `examples/stun`, tested native
    and in the BPF probe with a base type (`Address`) and an added one.
 4. The STUN server's RFC 5780 schema on libstun's `stun.pkt`.

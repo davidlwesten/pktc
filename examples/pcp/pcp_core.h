@@ -14,6 +14,9 @@
 
 #include "pcp_gen.h"
 
+/* Identifies this header, for schemas that extend this one. */
+constexpr uint64_t PCP_SCHEMA_HASH = 0xf4b20b315b281667;
+
 #ifdef __bpf__
 #ifndef PCP_CAP
 #define PCP_CAP 2048

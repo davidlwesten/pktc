@@ -14,6 +14,9 @@
 
 #include "stun_gen.h"
 
+/* Identifies this header, for schemas that extend this one. */
+constexpr uint64_t STUN_SCHEMA_HASH = 0x7abbcaf491895ddc;
+
 #ifdef __bpf__
 #ifndef STUN_CAP
 #define STUN_CAP 2048

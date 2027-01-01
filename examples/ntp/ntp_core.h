@@ -14,6 +14,9 @@
 
 #include "ntp_gen.h"
 
+/* Identifies this header, for schemas that extend this one. */
+constexpr uint64_t NTP_SCHEMA_HASH = 0x5e95dc90e3ebd818;
+
 #ifdef __bpf__
 #ifndef NTP_CAP
 #define NTP_CAP 2048

@@ -31,7 +31,7 @@ def load(path: pathlib.Path, include: list[pathlib.Path] = ()):
             if found is None:
                 raise SchemaError([(s.extends_line,
                                     f"cannot find base '{s.extends}'")])
-            s.base = load(found, include)
+            s.base, s.base_source = load(found, include), found.name
             if s.base.extends is not None:
                 raise SchemaError([(s.extends_line, f"'{s.extends}' extends another "
                                     "schema, which is not supported")])
@@ -48,11 +48,8 @@ def compile_schema(path: pathlib.Path, fuzz: bool = False,
                    include: list[pathlib.Path] = ()) -> tuple[str, dict[str, str]]:
     """Return (proto name, {output file name: text})."""
     s = load(path, include)
-    if s.base is not None:
-        e = SchemaError([(s.extends_line, "extensions are checked but not generated yet")])
-        e.path = path
-        raise e
-    proto = lower(s, path.name)
+    base = lower(s.base, s.base_source) if s.base else None
+    proto = lower(s, path.name, base)
     h_file, core_file, c_file, fuzz_file = file_names(proto.name, name)
     h, core, c = emit(proto, name)
     files = {h_file: h, core_file: core, c_file: c}

@@ -1,4 +1,5 @@
 """Emit: IR -> <proto>_gen.h and <proto>_gen.c (or <name>.h and <name>.c)."""
+import hashlib
 import re
 from string import Template
 
@@ -102,6 +103,15 @@ def finish(lines: list[str], macro: str, last: str) -> list[str]:
     return lines + [last]
 
 
+HASH_LINE = "constexpr uint64_t {P}_SCHEMA_HASH = {hash};"
+
+
+def core_hash(core: str) -> str:
+    """64 bits identifying a core header, over its text without the line
+    that carries them."""
+    return "0x" + hashlib.sha256(core.encode()).hexdigest()[:16]
+
+
 def file_names(proto: str, name: str | None = None) -> tuple[str, str, str, str]:
     """Output file names: (header, core header, source, fuzz harness). By
     default <proto>_gen.h, <proto>_core.h, <proto>_gen.c and <proto>_fuzz.c;
@@ -118,6 +128,9 @@ class Emitter:
         self.h_file, self.core_file, self.c_file, self.fuzz_file = file_names(proto.name, name)
         self.p = proto.name.lower()
         self.P = proto.name.upper()
+        self.base = Emitter(proto.base) if proto.base else None
+        if self.base:
+            self.base_core, self.base_used = self.base.core_text()
         ops = [op for st in proto.structs for op in st.ops]
         self.uses_cstr = any(isinstance(op, Cstr) for op in ops)
         self.uses_bytes = any(isinstance(op, (Rest, Bytes)) or
@@ -139,9 +152,48 @@ class Emitter:
                 return op.fallback or any(a.struct in self.core for a in op.arms)
         return False
 
+    def sname(self, name: str) -> str:
+        """C name of a struct: the base's, for a struct from the base."""
+        b = self.base
+        return f"{b.p}_{name}" if b and name in b.struct_names() else f"{self.p}_{name}"
+
+    def struct_names(self) -> set[str]:
+        return {st.name for st in self.proto.structs}
+
+    def ename(self, enum: str) -> str:
+        """C name of an enum: the base's, for an enum from the base."""
+        b = self.base
+        return f"{b.p}_{enum}" if b and enum in b.enum_names() else f"{self.p}_{enum}"
+
+    def enum_names(self) -> set[str]:
+        return {e.name for e in self.proto.enums}
+
+    def econst(self, enum: str, tag: str) -> str:
+        """C name of an enum value: the extension's for a value it adds."""
+        b = self.base
+        added = {t for t, _ in self.proto.added.get(enum, [])}
+        P = b.P if b and enum in b.enum_names() and tag not in added else self.P
+        return f"{P}_{enum.upper()}_{tag}"
+
+    def tag(self, d: Dispatch, expr: str) -> str:
+        """What a switch on d switches on: the tag, or its integer value if
+        this extension added values to its enum, which are not the enum's
+        own enumerators."""
+        if d.enum not in self.proto.added:
+            return expr
+        width = next(e.width for e in self.base.proto.enums if e.name == d.enum)
+        return f"({c_uint(width)}){expr}"
+
     def tname(self, name: str, core: bool = False) -> str:
         """C name of a schema struct: its core struct if core and it has one."""
-        return f"{self.p}_{name}_core" if core and name in self.core else f"{self.p}_{name}"
+        return f"{self.p}_{name}_core" if core and name in self.core else self.sname(name)
+
+    def base_size(self, name: str) -> int | None:
+        """The fixed size of a base struct, which is all an extension can
+        use: the base's size functions are static."""
+        b = self.base
+        st = next((st for st in b.proto.structs if st.name == name), None) if b else None
+        return st.min_size if st else None
 
     def t(self, text: str, **kw) -> str:
         return Template(text).substitute(p=self.p, P=self.P, **kw)
@@ -152,17 +204,28 @@ class Emitter:
         guard = f"{self.P}_GEN_H"
         out = [f"/* Generated from {self.proto.source} -- do not edit. */",
                f"#ifndef {guard}", f"#define {guard}", "",
-               "#include <stdbool.h>", "#include <stddef.h>", "#include <stdint.h>", "",
-               self.t(H_STATUS)]
+               "#include <stdbool.h>", "#include <stddef.h>", "#include <stdint.h>", ""]
+        b = self.base
+        if b:
+            out += [f'#include "{b.h_file}"', ""]
+        else:
+            out.append(self.t(H_STATUS))
         if self.proto.consts:
             types = table([(f"constexpr {c_uint(bits)}", f"{self.P}_{n}")
                            for n, bits, _ in self.proto.consts], " ")
             rows = table([(t, f" = {v};") for t, (_, _, v) in zip(types, self.proto.consts)], "")
             out += [f"/* Constants from {self.proto.source}. */", *rows, ""]
         out += [self.h_enum(e) for e in self.proto.enums]
-        if self.uses_cstr:
+        for name, variants in self.proto.added.items():
+            e = next(e for e in b.proto.enums if e.name == name)
+            t = f"enum {b.p}_{name}"
+            rows = [f"constexpr {t} {self.P}_{name.upper()}_{v} = ({t}){n};"
+                    for v, n in variants]
+            rows = [r if len(r) <= WIDTH else r.replace(" = ", " =\n    ", 1) for r in rows]
+            out += [f"/* Values added to {e.decl.split(' :')[0]}. */", *rows, ""]
+        if self.uses_cstr and not (b and b.uses_cstr):
             out.append(self.t(H_CSTR))
-        if self.uses_bytes:
+        if self.uses_bytes and not (b and b.uses_bytes):
             out.append(self.t(H_BYTES))
         for st in self.proto.structs:
             out.append(self.h_struct(st))
@@ -176,7 +239,7 @@ class Emitter:
         for st in self.proto.structs:
             if st.is_list_elem:
                 out.append(self.h_iter_api(st))
-        if self.uses_cstr:
+        if self.uses_cstr and not (b and b.uses_cstr):
             out.append(self.t(H_CSTR_MACRO))
         out.append("#endif")
         return "\n".join(out) + "\n"
@@ -197,7 +260,7 @@ class Emitter:
             case Bits(enum=None):
                 return c_uint(op.width)
             case Bits():
-                return f"enum {p}_{op.enum}"
+                return f"enum {self.ename(op.enum)}"
             case Cstr():
                 return f"struct {p}_cstr"
             case Rest() | Bytes():
@@ -236,7 +299,7 @@ class Emitter:
                                      "any other value"))
                     rows = table([(f"        {t}", f" {m};") for t, m, _ in arms], "")
                     rows = table([(r, "  /* ") for r in rows], "")
-                    rows = [join_wrapped(r, c.split(", "), ", ", " */")
+                    rows = [self.join_wrapped(r, c.split(", "), ", ", " */")
                             for r, (_, _, c) in zip(rows, arms)]
                     out += ["    union {", *rows, f"    }} {op.field};"]
                 case _:
@@ -261,16 +324,16 @@ class Emitter:
         return "\n".join([
             f"/* Decode one {st.schema_name}. Views in *out borrow buf: keep buf alive and",
             " * unchanged while using them. */",
-            sig(f"{p}_status {m}_decode",
+            self.sig(f"{p}_status {m}_decode",
                 [f"struct {m} *out", "const uint8_t *buf", "size_t len"], ";"),
             "",
             f"/* Encode into buf[0..cap). On {self.P}_OK, *written is the encoded length.",
             " * Views in *in must not overlap buf. */",
-            sig(f"{p}_status {m}_encode",
+            self.sig(f"{p}_status {m}_encode",
                 [f"const struct {m} *in", "uint8_t *buf", "size_t cap", "size_t *written"], ";"),
             "",
             f"/* Exact number of bytes {m}_encode will write, if it succeeds. */",
-            sig(f"size_t {m}_encoded_size", [f"const struct {m} *in"], ";"),
+            self.sig(f"size_t {m}_encoded_size", [f"const struct {m} *in"], ";"),
             ""])
 
     def h_iter_api(self, st: StructDecl) -> str:
@@ -278,8 +341,8 @@ class Emitter:
         return "\n".join([
             f"/* Iterate a decoded {st.schema_name}[..]. Decode already validated it,",
             " * so next() only returns false at the end. */",
-            sig(f"void {s}_iter_init", [f"struct {s}_iter *it", f"const struct {s}_list *list"], ";"),
-            sig(f"bool {s}_iter_next", [f"struct {s}_iter *it", f"struct {s} *out"], ";"),
+            self.sig(f"void {s}_iter_init", [f"struct {s}_iter *it", f"const struct {s}_list *list"], ";"),
+            self.sig(f"bool {s}_iter_next", [f"struct {s}_iter *it", f"struct {s} *out"], ";"),
             ""])
 
     # ---- core header ---------------------------------------------------------
@@ -289,6 +352,7 @@ class Emitter:
         code calls, and those the friendly layer's code (friendly) calls,
         but for turning offsets into pointers."""
         guard, src = f"{self.P}_CORE_H", self.proto.source
+        P = self.base.P if self.base else self.P  # the runtime's, which a program sets
         body = []
         for st in self.proto.structs:
             kind = "message" if st.is_message else "struct"
@@ -302,21 +366,83 @@ class Emitter:
                f" * The layer under {self.c_file}: decoding, with views as offsets into the",
                " * buffer rather than pointers, and the write cursor. It is not a stable API",
                " * and may change in any pktc release. A BPF program can include it directly:",
-               f" * built for BPF, every read and write is masked to {self.P}_CAP, a power of",
+               f" * built for BPF, every read and write is masked to {P}_CAP, a power of",
                " * two the program may define first (default 2048). The buffer must hold",
-               f" * {self.P}_CAP bytes, and longer messages are rejected, as are lists of more",
-               f" * than {self.P}_LIST_MAX elements (default 32), which keeps each loop within",
+               f" * {P}_CAP bytes, and longer messages are rejected, as are lists of more",
+               f" * than {P}_LIST_MAX elements (default 32), which keeps each loop within",
                " * what the verifier explores.",
                " */",
-               f"#ifndef {guard}", f"#define {guard}", "",
-               f'#include "{self.h_file}"', "",
-               self.t(H_CORE_MACROS),
-               rule("wire primitives"), "", self.t(C_RD_CURSOR), self.t(C_WR_CURSOR)]
-        if self.core:
-            out += [self.t(C_SPAN), self.t(C_MARK)]
+               f"#ifndef {guard}", f"#define {guard}", ""]
+        b = self.base
+        if b:
+            out += [f'#include "{b.core_file}"', f'#include "{self.h_file}"', "",
+                    f"static_assert({b.P}_SCHEMA_HASH == {core_hash(self.base_core)},",
+                    f'              "{b.core_file} is not the one {self.proto.source} '
+                    'was generated against");', ""]
+            used -= self.base_used
+            if used or self.core and not b.core:
+                out += [rule("wire primitives"), ""]
+            if self.core and not b.core:
+                out += [self.t(C_SPAN), self.t(C_MARK)]
+        else:
+            out += [f'#include "{self.h_file}"', "",
+                    "/* Identifies this header, for schemas that extend this one. */",
+                    HASH_LINE, "",
+                    self.t(H_CORE_MACROS),
+                    rule("wire primitives"), "", self.t(C_RD_CURSOR), self.t(C_WR_CURSOR)]
+            if self.core:
+                out += [self.t(C_SPAN), self.t(C_MARK)]
         out += [texts for k, texts in self.primitive_texts() if k in used]
         out += [body, "#endif"]
-        return "\n".join(out).rstrip("\n") + "\n", used
+        text = "\n".join(out).rstrip("\n") + "\n"
+        if not b:
+            text = text.replace(HASH_LINE, HASH_LINE.format(
+                P=self.P, hash=core_hash(self.unnamed(text.replace(HASH_LINE + "\n", "")))))
+        return text, used
+
+    def unnamed(self, core: str) -> str:
+        """core with the generated files' names taken out, which --name
+        changes without changing the code."""
+        for i, f in enumerate((self.h_file, self.core_file, self.c_file)):
+            core = core.replace(f, f"<file {i}>")
+        return core
+
+    def core_text(self) -> tuple[str, set[str]]:
+        """What the core header's hash covers, and the primitives in it."""
+        text, used = self.core_header(self.source_body())
+        text = "\n".join(l for l in text.split("\n")
+                         if not l.startswith(f"constexpr uint64_t {self.P}_SCHEMA_HASH"))
+        return self.unnamed(text), used
+
+    def sig(self, head: str, params: list[str], end: str) -> str:
+        r = self.base_names
+        return sig(r(head), [r(p) for p in params], end)
+
+    def sum_expr(self, lead: str, terms: list[str], end: str) -> str:
+        r = self.base_names
+        return sum_expr(r(lead), [r(t) for t in terms], end)
+
+    def join_wrapped(self, lead: str, terms: list[str], sep: str, end: str) -> str:
+        r = self.base_names
+        return join_wrapped(r(lead), [r(t) for t in terms], sep, end)
+
+    def base_names(self, text: str) -> str:
+        """text with the base's names for what an extension takes from its
+        base: the runtime and the base's primitives. The extension's code is
+        generated as any schema's is, then renamed."""
+        b = self.base
+        if not b:
+            return text
+        lower = ["status", "rd", "wr", "n_", "more"]
+        lower += ["span", "mark"] if b.core else []
+        lower += ["bytes"] if b.uses_bytes else []
+        lower += ["cstr"] if b.uses_cstr else []
+        upper = ["OK", "INVALID", "NOSPACE", "CAP", "LIST_MAX", "INLINE", "AT", "REPEAT"]
+        upper += ["CSTR"] if b.uses_cstr else []
+        lower += [k for k in self.base_used if not k.isupper()]
+        upper += [k for k in self.base_used if k.isupper()]
+        text = re.sub(rf"\b{self.p}_({'|'.join(map(re.escape, lower))})\b", rf"{b.p}_\1", text)
+        return re.sub(rf"\b{self.P}_({'|'.join(map(re.escape, upper))})\b", rf"{b.P}_\1", text)
 
     def core_struct(self, st: StructDecl) -> str:
         p, P, s = self.p, self.P, f"{self.p}_{st.name}"
@@ -327,7 +453,7 @@ class Emitter:
         lines = []
         for i, op in enumerate(st.ops):
             lines += self.read(op, st, f"bits{i}")
-        out += [sig(f"{P}_INLINE bool {s}_read",
+        out += [self.sig(f"{P}_INLINE bool {s}_read",
                     [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
                 *finish(lines, f"{P}_CHECK", "    return true;"), "}", ""]
         if st.is_message:
@@ -344,7 +470,7 @@ class Emitter:
                if isinstance(op, Dispatch) and not self.has_view(op)]
         if st.name not in self.core:
             lines = [l for op in st.ops for l in self.write(op, st)]
-            out += [sig(f"{P}_INLINE {p}_status {s}_write",
+            out += [self.sig(f"{P}_INLINE {p}_status {s}_write",
                         [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
                     *finish(lines or ["    (void)w;", "    (void)in;"], f"{P}_TRY",
                             f"    return {P}_OK;"), "}", ""]
@@ -362,13 +488,13 @@ class Emitter:
                     lines.append("    mark->length_at = w->off;")
                 lines += self.write(other, st, lengths=False)
             lines.append("    mark->start = w->off;")
-            out += [sig(f"{P}_INLINE {p}_status {s}_{op.field}_begin", params, " {"),
+            out += [self.sig(f"{P}_INLINE {p}_status {s}_{op.field}_begin", params, " {"),
                     *self.unused(lines), f"    return {P}_OK;", "}", ""]
             lines = self.end_lines(st, op)
             if n == len(views) - 1:
                 lines += [l for j in range(i + 1, len(st.ops))
                           for l in self.write(st.ops[j], st)]
-            out += [sig(f"{P}_INLINE {p}_status {s}_{op.field}_end", params, " {"),
+            out += [self.sig(f"{P}_INLINE {p}_status {s}_{op.field}_end", params, " {"),
                     *self.unused(lines), f"    return {P}_OK;", "}", ""]
             prev = i
         return out
@@ -405,10 +531,10 @@ class Emitter:
         default = (f"return {p}_rd_rest(r, &out->{d.field}.unknown);" if d.fallback
                    else "return false; /* unknown tag */")
         return "\n".join([
-            sig(f"{self.P}_INLINE bool {fn}_read",
+            self.sig(f"{self.P}_INLINE bool {fn}_read",
                 [f"struct {p}_rd *r", f"struct {self.tname(st.name, True)} *out"], " {"),
-            f"    switch (out->{d.tag}) {{",
-            *self.cases(d, f"{p}_{{s}}_read(r, &out->{d.field}.{{m}})", default)])
+            f"    switch ({self.tag(d, f'out->{d.tag}')}) {{",
+            *self.cases(d, f"{{s}}_read(r, &out->{d.field}.{{m}})", default)])
 
     def core_list(self, st: StructDecl) -> str:
         p, s = self.p, f"{self.p}_{st.name}"
@@ -416,7 +542,7 @@ class Emitter:
         return self.t(
             C_LIST_READ, s=st.name, S=st.schema_name, elem=self.tname(st.name, True),
             min=st.min_size, left=left,
-            list_read=sig(f"{self.P}_INLINE bool {s}_list_read",
+            list_read=self.sig(f"{self.P}_INLINE bool {s}_list_read",
                           [f"struct {p}_rd *r", f"struct {p}_span *out"], " {"))
 
     def core_message(self, st: StructDecl) -> str:
@@ -427,7 +553,7 @@ class Emitter:
                           f"        return {P}_INVALID;\n")
         return self.t(
             C_CORE_DECODE, s=s, S=st.schema_name, decode_max=decode_max,
-            decode=sig(f"{P}_INLINE {self.p}_status {s}_core_decode",
+            decode=self.sig(f"{P}_INLINE {self.p}_status {s}_core_decode",
                        [f"struct {self.tname(st.name, True)} *out", "const uint8_t *buf",
                         "size_t len"], " {"))
 
@@ -443,7 +569,7 @@ class Emitter:
         return "\n".join(body)
 
     def source(self, body: str, core_used: set[str]) -> str:
-        used = self.used(body, core_used)
+        used = self.used(body, core_used | (self.base_used if self.base else set()))
         out = [f"/* Generated from {self.proto.source} -- do not edit. */",
                f'#include "{self.core_file}"', ""]
         if used:
@@ -473,7 +599,7 @@ class Emitter:
         p, P, s = self.p, self.P, f"{self.p}_{st.name}"
         out = []
         if st.name in self.core:
-            out += [sig(f"static void {s}_view",
+            out += [self.sig(f"static void {s}_view",
                         ["const uint8_t *base", f"const struct {s}_core *in",
                          f"struct {s} *out"], " {"),
                     *self.view_body(st), "}", ""]
@@ -484,13 +610,13 @@ class Emitter:
                 out.append(self.dispatch_size(st, op))
 
         if st.name in self.core:
-            out += [sig(f"static {p}_status {s}_write",
+            out += [self.sig(f"static {p}_status {s}_write",
                         [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
                     f"    struct {p}_mark mark;",
                     *[l for op in st.ops if self.has_view(op) for l in self.write_view(op, st)],
                     f"    return {P}_OK;", "}", ""]
 
-        out += [sig(f"static size_t {s}_size", [f"const struct {s} *in"], " {"),
+        out += [self.sig(f"static size_t {s}_size", [f"const struct {s} *in"], " {"),
                 *self.size_body(st), "}", ""]
 
         if st.is_message:
@@ -521,7 +647,7 @@ class Emitter:
                 return [f"    for (size_t i = 0; i < {op.count}; i++)",
                         f"    {C}({p}_rd_u{8 * op.elem}(r, &out->{op.field}[i]));"]
             case Sub():
-                return [f"{C}({p}_{op.struct}_read(r, &out->{op.field}));"]
+                return [f"{C}({self.sname(op.struct)}_read(r, &out->{op.field}));"]
             case List(sized=True):
                 sub = f"{op.field}_r"
                 return [f"    struct {p}_rd {sub};",
@@ -581,7 +707,7 @@ class Emitter:
                 return [f"    for (size_t i = 0; i < {op.count}; i++)",
                         f"    {T}({p}_wr_u{8 * op.elem}(w, in->{op.field}[i]));"]
             case Sub():
-                return [f"{T}({p}_{op.struct}_write(w, &in->{op.field}));"]
+                return [f"{T}({self.sname(op.struct)}_write(w, &in->{op.field}));"]
             case Dispatch():
                 return [f"{T}({p}_{st.name}_{op.field}_write(w, in));"]
         raise AssertionError(op)
@@ -654,7 +780,7 @@ class Emitter:
                 lines += [f"    if ({value} > {mask})",
                           f"        return {P}_INVALID;"]
             terms.append(f"(({ct}){value} << {b.shift})" if b.shift else value)
-        lines.append(join_wrapped(f"{T}({wr}(w, ({ct})(", terms or ["0"], " | ", ")));"))
+        lines.append(self.join_wrapped(f"{T}({wr}(w, ({ct})(", terms or ["0"], " | ", ")));"))
         return lines
 
     def view(self, member: str, struct: str | None) -> list[str]:
@@ -694,10 +820,9 @@ class Emitter:
                               f"    out->{f}.items = NULL;",
                               f"    out->{f}.count = 0;"]
                 case Dispatch():
-                    enum = f"{P}_{op.enum.upper()}"
-                    lines.append(f"    switch (in->{op.tag}) {{")
+                    lines.append(f"    switch ({self.tag(op, f'in->{op.tag}')}) {{")
                     for a in op.arms:
-                        lines += [f"    case {enum}_{t}:" for t in a.tags]
+                        lines += [f"    case {self.econst(op.enum, t)}:" for t in a.tags]
                         lines += ["    " + l for l in
                                   self.view(f"{op.field}.{a.member}", a.struct)]
                         lines.append("        break;")
@@ -721,6 +846,8 @@ class Emitter:
                 return [n, f"{p}_pad_len({n}, {op.pad})"]
             case Rest() | Bytes():
                 return [f"in->{op.field}.len"]
+            case Sub() if self.base_size(op.struct) is not None:
+                return [self.base_size(op.struct)]
             case Sub():
                 return [f"{p}_{op.struct}_size(&in->{op.field})"]
             case List():
@@ -733,16 +860,16 @@ class Emitter:
         """Sum the field sizes, constants first."""
         terms = [t for op in st.ops for t in self.size(op, st)]
         lines = ["    (void)in;"] if all(isinstance(t, int) for t in terms) else []
-        return lines + [sum_expr("    return ", fold(terms) or ["0"], ";")]
+        return lines + [self.sum_expr("    return ", fold(terms) or ["0"], ";")]
 
     # ---- switch, list and message functions ------------------------------------
 
     def cases(self, d: Dispatch, call: str, default: str) -> list[str]:
-        enum = f"{self.P}_{d.enum.upper()}"
         lines = []
         for a in d.arms:
-            lines += [f"    case {enum}_{t}:" for t in a.tags]
-            lines.append(f"        return {call.format(m=a.member, s=a.struct)};")
+            lines += [f"    case {self.econst(d.enum, t)}:" for t in a.tags]
+            size = self.base_size(a.struct) if call.startswith("{s}_size") else None
+            lines.append(f"        return {size if size is not None else call.format(m=a.member, s=self.sname(a.struct))};")
         return lines + ["    default:", f"        {default}", "    }", "}", ""]
 
     def dispatch_write(self, st: StructDecl, d: Dispatch, core: bool) -> str:
@@ -753,18 +880,18 @@ class Emitter:
                    else f"return {P}_INVALID; /* unknown tag */")
         head = f"{P}_INLINE" if core else "static"
         return "\n".join([
-            sig(f"{head} {p}_status {fn}_write", [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
-            f"    switch (in->{d.tag}) {{",
-            *self.cases(d, f"{p}_{{s}}_write(w, &in->{d.field}.{{m}})", default)])
+            self.sig(f"{head} {p}_status {fn}_write", [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
+            f"    switch ({self.tag(d, f'in->{d.tag}')}) {{",
+            *self.cases(d, f"{{s}}_write(w, &in->{d.field}.{{m}})", default)])
 
     def dispatch_size(self, st: StructDecl, d: Dispatch) -> str:
         p, s, fn = self.p, f"{self.p}_{st.name}", f"{self.p}_{st.name}_{d.field}"
         default = (f"return in->{d.field}.unknown.len;" if d.fallback
                    else "return 0; /* unknown tag: encode fails */")
         return "\n".join([
-            sig(f"static size_t {fn}_size", [f"const struct {s} *in"], " {"),
-            f"    switch (in->{d.tag}) {{",
-            *self.cases(d, f"{p}_{{s}}_size(&in->{d.field}.{{m}})", default)])
+            self.sig(f"static size_t {fn}_size", [f"const struct {s} *in"], " {"),
+            f"    switch ({self.tag(d, f'in->{d.tag}')}) {{",
+            *self.cases(d, f"{{s}}_size(&in->{d.field}.{{m}})", default)])
 
     def c_list(self, st: StructDecl) -> str:
         p, s = self.p, f"{self.p}_{st.name}"
@@ -777,12 +904,12 @@ class Emitter:
             next_read = f"    if (!{s}_read(&r, out))\n        return false;"
         return self.t(
             C_LIST, s=st.name, S=st.schema_name, next_read=next_read,
-            list_write=sig(f"static {p}_status {s}_list_write",
+            list_write=self.sig(f"static {p}_status {s}_list_write",
                            [f"struct {p}_wr *w", f"const struct {s}_list *in"], " {"),
-            list_size=sig(f"static size_t {s}_list_size", [f"const struct {s}_list *in"], " {"),
-            iter_init=sig(f"void {s}_iter_init",
+            list_size=self.sig(f"static size_t {s}_list_size", [f"const struct {s}_list *in"], " {"),
+            iter_init=self.sig(f"void {s}_iter_init",
                           [f"struct {s}_iter *it", f"const struct {s}_list *list"], " {"),
-            iter_next=sig(f"bool {s}_iter_next", [f"struct {s}_iter *it", f"struct {s} *out"], " {"))
+            iter_next=self.sig(f"bool {s}_iter_next", [f"struct {s}_iter *it", f"struct {s} *out"], " {"))
 
     def c_message(self, st: StructDecl) -> str:
         p, P, s = self.p, self.P, f"{self.p}_{st.name}"
@@ -800,12 +927,12 @@ class Emitter:
             decode_body = f"    return {s}_core_decode(out, buf, len);"
         return self.t(
             C_MESSAGE, s=s, encode_max=encode_max, decode_body=decode_body,
-            decode=sig(f"{p}_status {s}_decode",
+            decode=self.sig(f"{p}_status {s}_decode",
                        [f"struct {s} *out", "const uint8_t *buf", "size_t len"], " {"),
-            encode=sig(f"{p}_status {s}_encode",
+            encode=self.sig(f"{p}_status {s}_encode",
                        [f"const struct {s} *in", "uint8_t *buf", "size_t cap",
                         "size_t *written"], " {"),
-            encoded_size=sig(f"size_t {s}_encoded_size", [f"const struct {s} *in"], " {"))
+            encoded_size=self.sig(f"size_t {s}_encoded_size", [f"const struct {s} *in"], " {"))
 
 class FuzzEmitter(Emitter):
     """A libFuzzer harness for the generated code (<proto>_fuzz.c).
@@ -821,8 +948,24 @@ class FuzzEmitter(Emitter):
     def harness(self) -> str:
         ops = [op for st in self.proto.structs for op in st.ops]
         self.uses_arena = any(isinstance(op, (Cstr, List)) for op in ops)
-        self.structs = {st.name: st for st in self.proto.structs}
-        self.enums = {e.name: e for e in self.proto.enums}
+        base = self.proto.base.structs if self.proto.base else []
+        self.structs = {st.name: st for st in [*base, *self.proto.structs]}
+        self.enums = {e.name: e for e in [*(self.proto.base.enums if self.proto.base else []),
+                                           *self.proto.enums]}
+        for name, variants in self.proto.added.items():
+            e = self.enums[name]
+            self.enums[name] = EnumDecl(e.name, e.decl, e.width, e.variants + variants)
+        # the base's walk and build functions are its harness's own
+        needed, todo = [], [st for st in self.proto.structs]
+        while todo:
+            for op in todo.pop().ops:
+                for name in ([op.struct] if isinstance(op, Sub) else
+                             [a.struct for a in op.arms] if isinstance(op, Dispatch) else []):
+                    st = self.structs[name]
+                    if st in base and st not in needed:
+                        needed.append(st)
+                        todo.append(st)
+        fuzzed = [st for st in base if st in needed] + self.proto.structs
         out = [f"/* Generated from {self.proto.source} -- do not edit.",
                " *",
                f" * libFuzzer harness for the code in {self.c_file}. Each input is used twice:",
@@ -836,9 +979,9 @@ class FuzzEmitter(Emitter):
                f'#include "{self.h_file}"', "",
                self.t(F_COMMON)]
         body = []
-        for st in self.proto.structs:
+        for st in fuzzed:
             body += self.walk(st)
-        for st in self.proto.structs:
+        for st in fuzzed:
             body += self.build(st)
         for st in self.proto.structs:
             if st.is_message:
@@ -892,17 +1035,16 @@ class FuzzEmitter(Emitter):
                              f"            walk_{op.elem}(&item);",
                              "    }"]
                 case Dispatch():
-                    enum = f"{P}_{op.enum.upper()}"
-                    body.append(f"    switch (v->{op.tag}) {{")
+                    body.append(f"    switch ({self.tag(op, f'v->{op.tag}')}) {{")
                     for a in op.arms:
-                        body += [f"    case {enum}_{t}:" for t in a.tags]
+                        body += [f"    case {self.econst(op.enum, t)}:" for t in a.tags]
                         body += [f"        walk_{a.struct}(&v->{op.field}.{a.member});",
                                  "        break;"]
                     body.append("    default:")
                     if op.fallback:
                         body.append(f"        walk_bytes(&v->{op.field}.unknown);")
                     body += ["        break;", "    }"]
-        return [f"static void walk_{st.name}(const struct {p}_{st.name} *v) {{",
+        return [f"static void walk_{st.name}(const struct {self.sname(st.name)} *v) {{",
                 *(body or ["    (void)v;"]), "}", ""]
 
     def exact(self, st: StructDecl) -> bool:
@@ -1017,14 +1159,13 @@ class FuzzEmitter(Emitter):
                              "    }"]
                 case Dispatch():
                     body += self.build_dispatch(op)
-        return [f"static void build_{st.name}(struct src *in, struct {p}_{st.name} *v) {{",
+        return [f"static void build_{st.name}(struct src *in, struct {self.sname(st.name)} *v) {{",
                 *(body or ["    (void)in;", "    (void)v;"]), "}", ""]
 
     def build_dispatch(self, d: Dispatch) -> list[str]:
-        P, enum = self.P, self.enums[d.enum]
-        prefix = f"{P}_{d.enum.upper()}"
+        enum = self.enums[d.enum]
         values = dict(enum.variants)
-        cases = [(f"{prefix}_{t}", a) for a in d.arms for t in a.tags]
+        cases = [(self.econst(d.enum, t), a) for a in d.arms for t in a.tags]
         unknown = None
         if d.fallback:  # a value no arm handles, if the enum's width has one
             listed = {values[t] for a in d.arms for t in a.tags}
@@ -1038,7 +1179,7 @@ class FuzzEmitter(Emitter):
                       "        break;"]
         if unknown is not None:
             lines += ["    default:",
-                      f"        v->{d.tag} = (enum {self.p}_{d.enum}){unknown};  /* no arm */",
+                      f"        v->{d.tag} = (enum {self.ename(d.enum)}){unknown};  /* no arm */",
                       f"        take_bytes(in, &v->{d.field}.unknown, SIZE_MAX);",
                       "        break;"]
         else:  # the last case catches everything, so -Wswitch needs no default
@@ -1084,11 +1225,12 @@ def emit(proto: Proto, name: str | None = None) -> tuple[str, str, str]:
     e = Emitter(proto, name)
     body = e.source_body()
     core, used = e.core_header(body)
-    return e.header(), core, e.source(body, used)
+    return tuple(e.base_names(t) for t in (e.header(), core, e.source(body, used)))
 
 
 def emit_fuzz(proto: Proto, name: str | None = None) -> str:
-    return FuzzEmitter(proto, name).harness()
+    e = FuzzEmitter(proto, name)
+    return e.base_names(e.harness())
 
 
 # ---- fuzz harness templates ------------------------------------------------------

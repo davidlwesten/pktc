@@ -4,7 +4,7 @@ Decode, encode and size are all generated from the same op list, so they
 cannot disagree about the wire format. Names in the IR are already C-ready
 (snake_case), so the emitter never derives names itself.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from check import BYTE_INTS, field_bits, int_bits, is_int_field, size_bounds, snake
 from schema import Schema, Struct, Field, Switch, Type
 
@@ -114,12 +114,21 @@ class Proto:
     consts: list[tuple[str, int, str]]   # (C-ready name, bits, value as written)
     enums: list[EnumDecl]
     structs: list[StructDecl]   # dependencies first; only those reachable from a message
+    base: "Proto | None" = None  # the base an extension extends
+    added: dict[str, list[tuple[str, int]]] = field(default_factory=dict)  # enum: variants
 
 
-def lower(s: Schema, source: str) -> Proto:
-    """Lower a schema that check() accepted."""
-    enums = {e.name: e for e in s.enums}
-    structs = {st.name: st for st in s.structs}
+def lower(s: Schema, source: str, base: Proto | None = None) -> Proto:
+    """Lower a schema that check() accepted. An extension needs its base,
+    lowered; only the extension's own structs are lowered, and may be
+    messages or not."""
+    decls = [s.base, s] if s.base else [s]
+    enums = {e.name: e for d in decls for e in d.enums}
+    for x in s.enum_exts:
+        e = enums[x.name]
+        enums[x.name] = type(e)(e.name, e.base, e.variants + x.variants, e.line)
+    structs = {st.name: st for d in decls for st in d.structs}
+    own = {st.name for st in s.structs}
     bounds = size_bounds(s)
     out: dict[str, StructDecl] = {}
 
@@ -130,7 +139,8 @@ def lower(s: Schema, source: str) -> Proto:
         ops = lower_fields(st)
         for f in st.fields:
             for dep in deps(f):
-                visit(structs[dep])
+                if dep in own:
+                    visit(structs[dep])
         del out[st.name]
         kind = "message" if st.is_message else "struct"
         decl = (f"{kind} {st.name}" + (f" max {st.max}" if st.max is not None else ""),
@@ -211,7 +221,7 @@ def lower(s: Schema, source: str) -> Proto:
         return []
 
     for st in s.structs:
-        if st.is_message:
+        if st.is_message or s.base:
             visit(st)
 
     decls = list(out.values())
@@ -228,6 +238,9 @@ def lower(s: Schema, source: str) -> Proto:
                         [(snake(v.name).upper(), v.value) for v in e.variants])
                for e in s.enums],
         structs=decls,
+        base=base,
+        added={snake(x.name): [(snake(v.name).upper(), v.value) for v in x.variants]
+               for x in s.enum_exts},
     )
 
 

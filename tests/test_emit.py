@@ -537,6 +537,142 @@ class Bpf(unittest.TestCase):
         self.bpf("bits", BITS)
 
 
+# A base with an attribute framing, and an extension adding an attribute
+# type, a message using a base struct, and a switch over the base's enum
+# with an arm for the added value.
+EXT_BASE = """
+protocol base;
+enum Type : u16 { NAME = 1, PAIR = 2 }
+struct Pair { a: u8; b: u8; }
+struct Attr { type: Type; length: u16; value: u8[length] pad 4; }
+message Msg { attrs: Attr[..]; }
+message PairOnly { pair: Pair; }
+"""
+EXT = """
+protocol ext;
+extend "base.pkt";
+extend enum Type { FLAGS = 3 }
+message Flags { _: u6 = 0; up: u1; down: u1; pair: Pair; }
+message Tagged { type: Type; body: switch (type) { FLAGS => Bits, _ => u8[..], }; }
+struct Bits { on: u8; }
+"""
+EXT_TEST = r"""
+#include <stdio.h>
+#include <string.h>
+#include "ext_core.h"
+
+int main(void) {
+    /* an extension value written into a base attribute, with both writers
+     * on the base's cursor */
+    uint8_t buf[64];
+    struct base_wr w = { buf, 0, sizeof buf };
+    struct base_attr attr = { .type = EXT_TYPE_FLAGS };
+    struct ext_flags flags = { .up = 1, .down = 0, .pair = { 7, 9 } };
+    struct base_mark mark;
+    if (base_attr_value_begin(&w, &attr, &mark) != BASE_OK ||
+        ext_flags_write(&w, &flags) != BASE_OK ||
+        base_attr_value_end(&w, &attr, &mark) != BASE_OK)
+        return 1;
+    static const uint8_t want[] = { 0, 3, 0, 3, 2, 7, 9, 0 };
+    if (w.off != sizeof want || memcmp(buf, want, sizeof want) != 0)
+        return 2;
+
+    struct base_msg msg;
+    if (base_msg_decode(&msg, buf, w.off) != BASE_OK)
+        return 3;
+    struct base_attr_iter it;
+    struct base_attr got;
+    base_attr_iter_init(&it, &msg.attrs);
+    if (!base_attr_iter_next(&it, &got) || got.type != EXT_TYPE_FLAGS)
+        return 4;
+    struct ext_flags back;
+    if (ext_flags_decode(&back, got.value.ptr, got.value.len) != BASE_OK ||
+        back.up != 1 || back.down != 0 || back.pair.a != 7 || back.pair.b != 9)
+        return 5;
+
+    struct ext_tagged tagged;
+    static const uint8_t t[] = { 0, 3, 5 };
+    if (ext_tagged_decode(&tagged, t, sizeof t) != BASE_OK ||
+        tagged.body.bits.on != 5 || ext_tagged_encoded_size(&tagged) != 3)
+        return 6;
+    puts("ok");
+    return 0;
+}
+"""
+
+
+class Extend(unittest.TestCase):
+    """An extension's code compiles and works on its base's generated code."""
+
+    def generate(self, d: pathlib.Path, fuzz: bool = False) -> None:
+        (d / "base.pkt").write_text(EXT_BASE)
+        (d / "ext.pkt").write_text(EXT)
+        for schema in ("base.pkt", "ext.pkt"):
+            _, files = compile_schema(d / schema, fuzz)
+            for name, text in files.items():
+                (d / name).write_text(text)
+
+    def cc(self, cc: str, d: pathlib.Path, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([cc, *CFLAGS, *args], cwd=d, capture_output=True, text=True)
+
+    @unittest.skipUnless(HAVE_CC, f"{CC} not available")
+    def test_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            self.generate(d)
+            (d / "t.c").write_text(EXT_TEST)
+            build = self.cc(CC, d, *SANITIZE, "t.c", "ext_gen.c", "base_gen.c", "-o", "t")
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run(["./t"], cwd=d, capture_output=True, text=True)
+            self.assertEqual((run.returncode, run.stdout.strip()), (0, "ok"))
+
+    @unittest.skipUnless(HAVE_CC, f"{CC} not available")
+    def test_other_base(self):
+        """Built against another version of the base, it fails to compile."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            self.generate(d)
+            (d / "base.pkt").write_text(EXT_BASE.replace("b: u8;", "b: u16;"))
+            _, files = compile_schema(d / "base.pkt")
+            (d / "base_core.h").write_text(files["base_core.h"])
+            build = self.cc(CC, d, "-c", "ext_gen.c", "-o", "/dev/null")
+            self.assertNotEqual(build.returncode, 0)
+            self.assertIn("base_core.h is not the one ext.pkt was generated against", build.stderr)
+
+    @unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'clang'} not available")
+    def test_bpf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            self.generate(d)
+            (d / "probe.c").write_text("\n".join([
+                '#include "ext_core.h"',
+                "int probe(const uint8_t *buf, size_t len, uint8_t *out) {",
+                "    struct ext_flags f;",
+                "    struct ext_tagged_core t;",
+                "    struct base_wr w = { out, 0, BASE_CAP };",
+                "    int n = ext_flags_core_decode(&f, buf, len);",
+                "    n += ext_tagged_core_decode(&t, buf, len);",
+                "    n += ext_flags_write(&w, &f);",
+                "    return n + (int)w.off;",
+                "}", ""]))
+            build = self.cc(FUZZ_CC, d, "-O2", "--target=bpf", "-ffreestanding", "-S",
+                            "probe.c", "-o", "-")
+            self.assertEqual(build.returncode, 0, build.stderr)
+            self.assertNotIn("call", build.stdout)
+
+    @unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'clang'} not available")
+    def test_fuzz(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = pathlib.Path(tmp)
+            self.generate(d, fuzz=True)
+            build = self.cc(FUZZ_CC, d, "-g", "-fsanitize=fuzzer,address,undefined",
+                            "ext_fuzz.c", "ext_gen.c", "-o", "fuzz")
+            self.assertEqual(build.returncode, 0, build.stderr)
+            if FUZZ_SECONDS:
+                run = subprocess.run(["./fuzz", f"-max_total_time={FUZZ_SECONDS}"],
+                                     cwd=d, capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr[-3000:])
+
 @unittest.skipUnless(HAVE_FUZZ_CC, f"{FUZZ_CC or 'fuzzing'} not available")
 class Fuzz(unittest.TestCase):
     """Generate each protocol's libFuzzer harness and run it briefly (or,
