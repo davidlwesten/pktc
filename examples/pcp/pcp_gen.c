@@ -20,13 +20,13 @@ static void pcp_option_view(const uint8_t *base,
 
 static pcp_status pcp_option_write(struct pcp_wr *w,
                                    const struct pcp_option *in) {
-    PCP_TRY(pcp_wr_u8(w, in->code));
-    PCP_TRY(pcp_wr_zero(w, 1));
+    struct pcp_mark mark;
     if (in->data.len > 0xffff)
         return PCP_INVALID;
-    PCP_TRY(pcp_wr_u16(w, (uint16_t)(in->data.len)));
+    PCP_TRY(pcp_option_data_begin(w, in, &mark));
     PCP_TRY(pcp_wr_raw(w, in->data.ptr, in->data.len));
-    return pcp_wr_zero(w, pcp_pad_len(in->data.len, 4));
+    PCP_TRY(pcp_option_data_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_option_size(const struct pcp_option *in) {
@@ -93,7 +93,11 @@ static void pcp_announce_view(const uint8_t *base,
 
 static pcp_status pcp_announce_write(struct pcp_wr *w,
                                      const struct pcp_announce *in) {
-    return pcp_option_list_write(w, &in->options);
+    struct pcp_mark mark;
+    PCP_TRY(pcp_announce_options_begin(w, in, &mark));
+    PCP_TRY(pcp_option_list_write(w, &in->options));
+    PCP_TRY(pcp_announce_options_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_announce_size(const struct pcp_announce *in) {
@@ -118,13 +122,11 @@ static void pcp_map_view(const uint8_t *base, const struct pcp_map_core *in,
 }
 
 static pcp_status pcp_map_write(struct pcp_wr *w, const struct pcp_map *in) {
-    PCP_TRY(pcp_wr_raw(w, in->nonce, 12));
-    PCP_TRY(pcp_wr_u8(w, in->protocol));
-    PCP_TRY(pcp_wr_zero(w, 3));
-    PCP_TRY(pcp_wr_u16(w, in->internal_port));
-    PCP_TRY(pcp_wr_u16(w, in->external_port));
-    PCP_TRY(pcp_wr_raw(w, in->external_ip, 16));
-    return pcp_option_list_write(w, &in->options);
+    struct pcp_mark mark;
+    PCP_TRY(pcp_map_options_begin(w, in, &mark));
+    PCP_TRY(pcp_option_list_write(w, &in->options));
+    PCP_TRY(pcp_map_options_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_map_size(const struct pcp_map *in) {
@@ -152,16 +154,11 @@ static void pcp_peer_view(const uint8_t *base, const struct pcp_peer_core *in,
 }
 
 static pcp_status pcp_peer_write(struct pcp_wr *w, const struct pcp_peer *in) {
-    PCP_TRY(pcp_wr_raw(w, in->nonce, 12));
-    PCP_TRY(pcp_wr_u8(w, in->protocol));
-    PCP_TRY(pcp_wr_zero(w, 3));
-    PCP_TRY(pcp_wr_u16(w, in->internal_port));
-    PCP_TRY(pcp_wr_u16(w, in->external_port));
-    PCP_TRY(pcp_wr_raw(w, in->external_ip, 16));
-    PCP_TRY(pcp_wr_u16(w, in->remote_port));
-    PCP_TRY(pcp_wr_zero(w, 2));
-    PCP_TRY(pcp_wr_raw(w, in->remote_ip, 16));
-    return pcp_option_list_write(w, &in->options);
+    struct pcp_mark mark;
+    PCP_TRY(pcp_peer_options_begin(w, in, &mark));
+    PCP_TRY(pcp_option_list_write(w, &in->options));
+    PCP_TRY(pcp_peer_options_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_peer_size(const struct pcp_peer *in) {
@@ -224,14 +221,11 @@ static size_t pcp_request_body_size(const struct pcp_request *in) {
 
 static pcp_status pcp_request_write(struct pcp_wr *w,
                                     const struct pcp_request *in) {
-    PCP_TRY(pcp_wr_u8(w, in->version));
-    if (in->opcode > 0x7f)
-        return PCP_INVALID;
-    PCP_TRY(pcp_wr_u8(w, (uint8_t)(in->opcode)));
-    PCP_TRY(pcp_wr_zero(w, 2));
-    PCP_TRY(pcp_wr_u32(w, in->lifetime));
-    PCP_TRY(pcp_wr_raw(w, in->client_ip, 16));
-    return pcp_request_body_write(w, in);
+    struct pcp_mark mark;
+    PCP_TRY(pcp_request_body_begin(w, in, &mark));
+    PCP_TRY(pcp_request_body_write(w, in));
+    PCP_TRY(pcp_request_body_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_request_size(const struct pcp_request *in) {
@@ -317,16 +311,11 @@ static size_t pcp_response_body_size(const struct pcp_response *in) {
 
 static pcp_status pcp_response_write(struct pcp_wr *w,
                                      const struct pcp_response *in) {
-    PCP_TRY(pcp_wr_u8(w, in->version));
-    if (in->opcode > 0x7f)
-        return PCP_INVALID;
-    PCP_TRY(pcp_wr_u8(w, (uint8_t)(0x80 | in->opcode)));
-    PCP_TRY(pcp_wr_zero(w, 1));
-    PCP_TRY(pcp_wr_u8(w, in->result));
-    PCP_TRY(pcp_wr_u32(w, in->lifetime));
-    PCP_TRY(pcp_wr_u32(w, in->epoch));
-    PCP_TRY(pcp_wr_zero(w, 12));
-    return pcp_response_body_write(w, in);
+    struct pcp_mark mark;
+    PCP_TRY(pcp_response_body_begin(w, in, &mark));
+    PCP_TRY(pcp_response_body_write(w, in));
+    PCP_TRY(pcp_response_body_end(w, in, &mark));
+    return PCP_OK;
 }
 
 static size_t pcp_response_size(const struct pcp_response *in) {

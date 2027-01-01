@@ -148,7 +148,8 @@ constexpr size_t NTP_PACKET_MIN_SIZE = 1;
 ntp_status ntp_packet_decode(struct ntp_packet *out, const uint8_t *buf,
                              size_t len);
 
-/* Encode into buf[0..cap). On NTP_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On NTP_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 ntp_status ntp_packet_encode(const struct ntp_packet *in, uint8_t *buf,
                              size_t cap, size_t *written);
 

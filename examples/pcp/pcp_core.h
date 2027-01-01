@@ -59,6 +59,13 @@ struct pcp_span {
     size_t len;
 };
 
+/* A field being written in place, between its _begin and _end: its contents
+ * start at start, and its length, if it has one, goes at length_at. */
+struct pcp_mark {
+    size_t start;
+    size_t length_at;
+};
+
 PCP_INLINE size_t pcp_rd_left(const struct pcp_rd *r) {
     return r->end - r->off;
 }
@@ -169,8 +176,8 @@ PCP_INLINE pcp_status pcp_wr_u32(struct pcp_wr *w, uint32_t v) {
     return PCP_OK;
 }
 
-PCP_INLINE pcp_status pcp_wr_raw(struct pcp_wr *w, const void *src,
-                                  size_t n) {
+PCP_INLINE pcp_status pcp_wr_raw(struct pcp_wr *w,
+                                  const void *restrict src, size_t n) {
     if (pcp_wr_left(w) < n)
         return PCP_NOSPACE;
 #ifdef __bpf__
@@ -200,6 +207,15 @@ PCP_INLINE pcp_status pcp_wr_zero(struct pcp_wr *w, size_t n) {
 #endif
     w->off += n;
     return PCP_OK;
+}
+
+/* Sets the n bytes at at to v, big-endian: fills in a length field that was
+ * written as zero. */
+PCP_INLINE void pcp_wr_put(struct pcp_wr *w, size_t at, uint32_t v,
+                           size_t n) {
+    uint8_t *buf = w->buf;
+    for (size_t i = 0; i < n; i++)
+        *pcp_wr_at(buf, at, i) = (uint8_t)(v >> 8 * (n - 1 - i));
 }
 
 /* Zero bytes that pad n bytes to a multiple of align. */
@@ -238,6 +254,29 @@ PCP_INLINE bool pcp_option_read(struct pcp_rd *r,
     return pcp_rd_skip(r, pcp_pad_len(data_len, 4));
 }
 
+PCP_INLINE pcp_status pcp_option_data_begin(struct pcp_wr *w,
+                                            const struct pcp_option *in,
+                                            struct pcp_mark *mark) {
+    PCP_TRY(pcp_wr_u8(w, in->code));
+    PCP_TRY(pcp_wr_zero(w, 1));
+    mark->length_at = w->off;
+    PCP_TRY(pcp_wr_zero(w, 2));
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_option_data_end(struct pcp_wr *w,
+                                          const struct pcp_option *in,
+                                          struct pcp_mark *mark) {
+    (void)in;
+    size_t len = w->off - mark->start;
+    if (len > 0xffff)
+        return PCP_INVALID;
+    pcp_wr_put(w, mark->length_at, (uint32_t)len, 2);
+    PCP_TRY(pcp_wr_zero(w, pcp_pad_len(len, 4)));
+    return PCP_OK;
+}
+
 /* ---- Option[..] --------------------------------------------------------- */
 
 /* Consumes the rest of r. Fails unless it is a whole number of Options. */
@@ -267,6 +306,23 @@ PCP_INLINE bool pcp_announce_read(struct pcp_rd *r,
     return pcp_option_list_read(r, &out->options);
 }
 
+PCP_INLINE pcp_status pcp_announce_options_begin(struct pcp_wr *w,
+                                                 const struct pcp_announce *in,
+                                                 struct pcp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_announce_options_end(struct pcp_wr *w,
+                                               const struct pcp_announce *in,
+                                               struct pcp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return PCP_OK;
+}
+
 /* ---- struct Map --------------------------------------------------------- */
 
 /* Map with offsets into the decoded buffer for views. */
@@ -287,6 +343,28 @@ PCP_INLINE bool pcp_map_read(struct pcp_rd *r, struct pcp_map_core *out) {
     PCP_CHECK(pcp_rd_u16(r, &out->external_port));
     PCP_CHECK(pcp_rd_raw(r, out->external_ip, 16));
     return pcp_option_list_read(r, &out->options);
+}
+
+PCP_INLINE pcp_status pcp_map_options_begin(struct pcp_wr *w,
+                                            const struct pcp_map *in,
+                                            struct pcp_mark *mark) {
+    PCP_TRY(pcp_wr_raw(w, in->nonce, 12));
+    PCP_TRY(pcp_wr_u8(w, in->protocol));
+    PCP_TRY(pcp_wr_zero(w, 3));
+    PCP_TRY(pcp_wr_u16(w, in->internal_port));
+    PCP_TRY(pcp_wr_u16(w, in->external_port));
+    PCP_TRY(pcp_wr_raw(w, in->external_ip, 16));
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_map_options_end(struct pcp_wr *w,
+                                          const struct pcp_map *in,
+                                          struct pcp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return PCP_OK;
 }
 
 /* ---- struct Peer -------------------------------------------------------- */
@@ -314,6 +392,31 @@ PCP_INLINE bool pcp_peer_read(struct pcp_rd *r, struct pcp_peer_core *out) {
     PCP_CHECK(pcp_rd_skip(r, 2));
     PCP_CHECK(pcp_rd_raw(r, out->remote_ip, 16));
     return pcp_option_list_read(r, &out->options);
+}
+
+PCP_INLINE pcp_status pcp_peer_options_begin(struct pcp_wr *w,
+                                             const struct pcp_peer *in,
+                                             struct pcp_mark *mark) {
+    PCP_TRY(pcp_wr_raw(w, in->nonce, 12));
+    PCP_TRY(pcp_wr_u8(w, in->protocol));
+    PCP_TRY(pcp_wr_zero(w, 3));
+    PCP_TRY(pcp_wr_u16(w, in->internal_port));
+    PCP_TRY(pcp_wr_u16(w, in->external_port));
+    PCP_TRY(pcp_wr_raw(w, in->external_ip, 16));
+    PCP_TRY(pcp_wr_u16(w, in->remote_port));
+    PCP_TRY(pcp_wr_zero(w, 2));
+    PCP_TRY(pcp_wr_raw(w, in->remote_ip, 16));
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_peer_options_end(struct pcp_wr *w,
+                                           const struct pcp_peer *in,
+                                           struct pcp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return PCP_OK;
 }
 
 /* ---- message Request ---------------------------------------------------- */
@@ -372,6 +475,29 @@ PCP_INLINE pcp_status pcp_request_core_decode(struct pcp_request_core *out,
     /* The message must account for every byte of the input. */
     if (!pcp_request_read(&r, out) || r.off != r.end)
         return PCP_INVALID;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_request_body_begin(struct pcp_wr *w,
+                                             const struct pcp_request *in,
+                                             struct pcp_mark *mark) {
+    PCP_TRY(pcp_wr_u8(w, in->version));
+    if (in->opcode > 0x7f)
+        return PCP_INVALID;
+    PCP_TRY(pcp_wr_u8(w, (uint8_t)(in->opcode)));
+    PCP_TRY(pcp_wr_zero(w, 2));
+    PCP_TRY(pcp_wr_u32(w, in->lifetime));
+    PCP_TRY(pcp_wr_raw(w, in->client_ip, 16));
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_request_body_end(struct pcp_wr *w,
+                                           const struct pcp_request *in,
+                                           struct pcp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
     return PCP_OK;
 }
 
@@ -435,6 +561,31 @@ PCP_INLINE pcp_status pcp_response_core_decode(struct pcp_response_core *out,
     /* The message must account for every byte of the input. */
     if (!pcp_response_read(&r, out) || r.off != r.end)
         return PCP_INVALID;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_response_body_begin(struct pcp_wr *w,
+                                              const struct pcp_response *in,
+                                              struct pcp_mark *mark) {
+    PCP_TRY(pcp_wr_u8(w, in->version));
+    if (in->opcode > 0x7f)
+        return PCP_INVALID;
+    PCP_TRY(pcp_wr_u8(w, (uint8_t)(0x80 | in->opcode)));
+    PCP_TRY(pcp_wr_zero(w, 1));
+    PCP_TRY(pcp_wr_u8(w, in->result));
+    PCP_TRY(pcp_wr_u32(w, in->lifetime));
+    PCP_TRY(pcp_wr_u32(w, in->epoch));
+    PCP_TRY(pcp_wr_zero(w, 12));
+    mark->start = w->off;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_response_body_end(struct pcp_wr *w,
+                                            const struct pcp_response *in,
+                                            struct pcp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
     return PCP_OK;
 }
 

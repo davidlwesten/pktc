@@ -59,6 +59,13 @@ struct tftp_span {
     size_t len;
 };
 
+/* A field being written in place, between its _begin and _end: its contents
+ * start at start, and its length, if it has one, goes at length_at. */
+struct tftp_mark {
+    size_t start;
+    size_t length_at;
+};
+
 TFTP_INLINE size_t tftp_rd_left(const struct tftp_rd *r) {
     return r->end - r->off;
 }
@@ -125,8 +132,8 @@ TFTP_INLINE tftp_status tftp_wr_u16(struct tftp_wr *w, uint16_t v) {
     return TFTP_OK;
 }
 
-TFTP_INLINE tftp_status tftp_wr_raw(struct tftp_wr *w, const void *src,
-                                  size_t n) {
+TFTP_INLINE tftp_status tftp_wr_raw(struct tftp_wr *w,
+                                  const void *restrict src, size_t n) {
     if (tftp_wr_left(w) < n)
         return TFTP_NOSPACE;
 #ifdef __bpf__
@@ -142,19 +149,16 @@ TFTP_INLINE tftp_status tftp_wr_raw(struct tftp_wr *w, const void *src,
     return TFTP_OK;
 }
 
-TFTP_INLINE tftp_status tftp_wr_cstr(struct tftp_wr *w,
-                                   const struct tftp_cstr *v) {
+/* Ends a cstr written from start: it must hold no NUL of its own. */
+TFTP_INLINE tftp_status tftp_wr_nul(struct tftp_wr *w, size_t start) {
 #ifdef __bpf__
-    for (size_t i = 0; i < v->len; i++)
-        if (v->ptr[i] == 0)
+    for (size_t i = start; i < w->off; i++)
+        if (*tftp_wr_at(w->buf, i, 0) == 0)
             return TFTP_INVALID;
 #else
-    if (v->len != 0 && memchr(v->ptr, 0, v->len) != NULL)
+    if (memchr(w->buf + start, 0, w->off - start) != NULL)
         return TFTP_INVALID;
 #endif
-    if (tftp_wr_left(w) < v->len + 1)
-        return TFTP_NOSPACE;
-    tftp_wr_raw(w, v->ptr, v->len);
     return tftp_wr_u8(w, 0);
 }
 
@@ -187,6 +191,38 @@ TFTP_INLINE bool tftp_option_read(struct tftp_rd *r,
                                   struct tftp_option_core *out) {
     TFTP_CHECK(tftp_rd_cstr(r, &out->name));
     return tftp_rd_cstr(r, &out->value);
+}
+
+TFTP_INLINE tftp_status tftp_option_name_begin(struct tftp_wr *w,
+                                               const struct tftp_option *in,
+                                               struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_option_name_end(struct tftp_wr *w,
+                                             const struct tftp_option *in,
+                                             struct tftp_mark *mark) {
+    (void)in;
+    TFTP_TRY(tftp_wr_nul(w, mark->start));
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_option_value_begin(struct tftp_wr *w,
+                                                const struct tftp_option *in,
+                                                struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_option_value_end(struct tftp_wr *w,
+                                              const struct tftp_option *in,
+                                              struct tftp_mark *mark) {
+    (void)in;
+    TFTP_TRY(tftp_wr_nul(w, mark->start));
+    return TFTP_OK;
 }
 
 /* ---- Option[..] --------------------------------------------------------- */
@@ -223,6 +259,52 @@ TFTP_INLINE bool tftp_request_read(struct tftp_rd *r,
     return tftp_option_list_read(r, &out->options);
 }
 
+TFTP_INLINE tftp_status tftp_request_filename_begin(
+    struct tftp_wr *w, const struct tftp_request *in, struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_request_filename_end(
+    struct tftp_wr *w, const struct tftp_request *in, struct tftp_mark *mark) {
+    (void)in;
+    TFTP_TRY(tftp_wr_nul(w, mark->start));
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_request_mode_begin(struct tftp_wr *w,
+                                                const struct tftp_request *in,
+                                                struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_request_mode_end(struct tftp_wr *w,
+                                              const struct tftp_request *in,
+                                              struct tftp_mark *mark) {
+    (void)in;
+    TFTP_TRY(tftp_wr_nul(w, mark->start));
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_request_options_begin(
+    struct tftp_wr *w, const struct tftp_request *in, struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_request_options_end(struct tftp_wr *w,
+                                                 const struct tftp_request *in,
+                                                 struct tftp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return TFTP_OK;
+}
+
 /* ---- struct Data -------------------------------------------------------- */
 
 /* Data with offsets into the decoded buffer for views. */
@@ -237,10 +319,32 @@ TFTP_INLINE bool tftp_data_read(struct tftp_rd *r,
     return tftp_rd_rest(r, &out->data);
 }
 
+TFTP_INLINE tftp_status tftp_data_data_begin(struct tftp_wr *w,
+                                             const struct tftp_data *in,
+                                             struct tftp_mark *mark) {
+    TFTP_TRY(tftp_wr_u16(w, in->block));
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_data_data_end(struct tftp_wr *w,
+                                           const struct tftp_data *in,
+                                           struct tftp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return TFTP_OK;
+}
+
 /* ---- struct Ack --------------------------------------------------------- */
 
 TFTP_INLINE bool tftp_ack_read(struct tftp_rd *r, struct tftp_ack *out) {
     return tftp_rd_u16(r, &out->block);
+}
+
+TFTP_INLINE tftp_status tftp_ack_write(struct tftp_wr *w,
+                                       const struct tftp_ack *in) {
+    return tftp_wr_u16(w, in->block);
 }
 
 /* ---- struct Error ------------------------------------------------------- */
@@ -257,6 +361,22 @@ TFTP_INLINE bool tftp_error_read(struct tftp_rd *r,
     return tftp_rd_cstr(r, &out->message);
 }
 
+TFTP_INLINE tftp_status tftp_error_message_begin(struct tftp_wr *w,
+                                                 const struct tftp_error *in,
+                                                 struct tftp_mark *mark) {
+    TFTP_TRY(tftp_wr_u16(w, in->code));
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_error_message_end(struct tftp_wr *w,
+                                               const struct tftp_error *in,
+                                               struct tftp_mark *mark) {
+    (void)in;
+    TFTP_TRY(tftp_wr_nul(w, mark->start));
+    return TFTP_OK;
+}
+
 /* ---- struct Oack -------------------------------------------------------- */
 
 /* Oack with offsets into the decoded buffer for views. */
@@ -267,6 +387,23 @@ struct tftp_oack_core {
 TFTP_INLINE bool tftp_oack_read(struct tftp_rd *r,
                                 struct tftp_oack_core *out) {
     return tftp_option_list_read(r, &out->options);
+}
+
+TFTP_INLINE tftp_status tftp_oack_options_begin(struct tftp_wr *w,
+                                                const struct tftp_oack *in,
+                                                struct tftp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_oack_options_end(struct tftp_wr *w,
+                                              const struct tftp_oack *in,
+                                              struct tftp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return TFTP_OK;
 }
 
 /* ---- message Packet ----------------------------------------------------- */
@@ -320,6 +457,23 @@ TFTP_INLINE tftp_status tftp_packet_core_decode(struct tftp_packet_core *out,
     /* The message must account for every byte of the input. */
     if (!tftp_packet_read(&r, out) || r.off != r.end)
         return TFTP_INVALID;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_packet_body_begin(struct tftp_wr *w,
+                                               const struct tftp_packet *in,
+                                               struct tftp_mark *mark) {
+    TFTP_TRY(tftp_wr_u16(w, in->opcode));
+    mark->start = w->off;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_packet_body_end(struct tftp_wr *w,
+                                             const struct tftp_packet *in,
+                                             struct tftp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
     return TFTP_OK;
 }
 

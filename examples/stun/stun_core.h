@@ -59,6 +59,13 @@ struct stun_span {
     size_t len;
 };
 
+/* A field being written in place, between its _begin and _end: its contents
+ * start at start, and its length, if it has one, goes at length_at. */
+struct stun_mark {
+    size_t start;
+    size_t length_at;
+};
+
 STUN_INLINE size_t stun_rd_left(const struct stun_rd *r) {
     return r->end - r->off;
 }
@@ -202,8 +209,8 @@ STUN_INLINE stun_status stun_wr_u32(struct stun_wr *w, uint32_t v) {
     return STUN_OK;
 }
 
-STUN_INLINE stun_status stun_wr_raw(struct stun_wr *w, const void *src,
-                                  size_t n) {
+STUN_INLINE stun_status stun_wr_raw(struct stun_wr *w,
+                                  const void *restrict src, size_t n) {
     if (stun_wr_left(w) < n)
         return STUN_NOSPACE;
 #ifdef __bpf__
@@ -233,6 +240,15 @@ STUN_INLINE stun_status stun_wr_zero(struct stun_wr *w, size_t n) {
 #endif
     w->off += n;
     return STUN_OK;
+}
+
+/* Sets the n bytes at at to v, big-endian: fills in a length field that was
+ * written as zero. */
+STUN_INLINE void stun_wr_put(struct stun_wr *w, size_t at, uint32_t v,
+                           size_t n) {
+    uint8_t *buf = w->buf;
+    for (size_t i = 0; i < n; i++)
+        *stun_wr_at(buf, at, i) = (uint8_t)(v >> 8 * (n - 1 - i));
 }
 
 /* Zero bytes that pad n bytes to a multiple of align. */
@@ -268,6 +284,28 @@ STUN_INLINE bool stun_attribute_read(struct stun_rd *r,
     STUN_CHECK(stun_rd_u16(r, &value_len));
     STUN_CHECK(stun_rd_bytes(r, &out->value, value_len));
     return stun_rd_skip(r, stun_pad_len(value_len, 4));
+}
+
+STUN_INLINE stun_status stun_attribute_value_begin(
+    struct stun_wr *w, const struct stun_attribute *in,
+    struct stun_mark *mark) {
+    STUN_TRY(stun_wr_u16(w, in->type));
+    mark->length_at = w->off;
+    STUN_TRY(stun_wr_zero(w, 2));
+    mark->start = w->off;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_attribute_value_end(
+    struct stun_wr *w, const struct stun_attribute *in,
+    struct stun_mark *mark) {
+    (void)in;
+    size_t len = w->off - mark->start;
+    if (len > 0xffff)
+        return STUN_INVALID;
+    stun_wr_put(w, mark->length_at, (uint32_t)len, 2);
+    STUN_TRY(stun_wr_zero(w, stun_pad_len(len, 4)));
+    return STUN_OK;
 }
 
 /* ---- Attribute[..] ------------------------------------------------------ */
@@ -329,16 +367,49 @@ STUN_INLINE stun_status stun_message_core_decode(struct stun_message_core *out,
     return STUN_OK;
 }
 
+STUN_INLINE stun_status stun_message_attributes_begin(
+    struct stun_wr *w, const struct stun_message *in, struct stun_mark *mark) {
+    if (in->type > 0x3fff)
+        return STUN_INVALID;
+    STUN_TRY(stun_wr_u16(w, (uint16_t)(in->type)));
+    mark->length_at = w->off;
+    STUN_TRY(stun_wr_zero(w, 2));
+    STUN_TRY(stun_wr_u32(w, (uint32_t)(0x2112a442)));
+    STUN_TRY(stun_wr_raw(w, in->transaction_id, 12));
+    mark->start = w->off;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_message_attributes_end(
+    struct stun_wr *w, const struct stun_message *in, struct stun_mark *mark) {
+    (void)in;
+    size_t len = w->off - mark->start;
+    if (len > 0xffff)
+        return STUN_INVALID;
+    stun_wr_put(w, mark->length_at, (uint32_t)len, 2);
+    return STUN_OK;
+}
+
 /* ---- struct Ipv4 -------------------------------------------------------- */
 
 STUN_INLINE bool stun_ipv4_read(struct stun_rd *r, struct stun_ipv4 *out) {
     return stun_rd_raw(r, out->addr, 4);
 }
 
+STUN_INLINE stun_status stun_ipv4_write(struct stun_wr *w,
+                                        const struct stun_ipv4 *in) {
+    return stun_wr_raw(w, in->addr, 4);
+}
+
 /* ---- struct Ipv6 -------------------------------------------------------- */
 
 STUN_INLINE bool stun_ipv6_read(struct stun_rd *r, struct stun_ipv6 *out) {
     return stun_rd_raw(r, out->addr, 16);
+}
+
+STUN_INLINE stun_status stun_ipv6_write(struct stun_wr *w,
+                                        const struct stun_ipv6 *in) {
+    return stun_wr_raw(w, in->addr, 16);
 }
 
 /* ---- message Address ---------------------------------------------------- */
@@ -378,6 +449,26 @@ STUN_INLINE stun_status stun_address_core_decode(struct stun_address *out,
     return STUN_OK;
 }
 
+STUN_INLINE stun_status stun_address_address_write(
+    struct stun_wr *w, const struct stun_address *in) {
+    switch (in->family) {
+    case STUN_FAMILY_IPV4:
+        return stun_ipv4_write(w, &in->address.ipv4);
+    case STUN_FAMILY_IPV6:
+        return stun_ipv6_write(w, &in->address.ipv6);
+    default:
+        return STUN_INVALID; /* unknown tag */
+    }
+}
+
+STUN_INLINE stun_status stun_address_write(struct stun_wr *w,
+                                           const struct stun_address *in) {
+    STUN_TRY(stun_wr_zero(w, 1));
+    STUN_TRY(stun_wr_u8(w, in->family));
+    STUN_TRY(stun_wr_u16(w, in->port));
+    return stun_address_address_write(w, in);
+}
+
 /* ---- message ErrorCode -------------------------------------------------- */
 
 /* ErrorCode with offsets into the decoded buffer for views. */
@@ -410,6 +501,26 @@ STUN_INLINE stun_status stun_error_code_core_decode(
     return STUN_OK;
 }
 
+STUN_INLINE stun_status stun_error_code_reason_begin(
+    struct stun_wr *w, const struct stun_error_code *in,
+    struct stun_mark *mark) {
+    if (in->class > 0x7)
+        return STUN_INVALID;
+    STUN_TRY(stun_wr_u24(w, (uint32_t)(in->class)));
+    STUN_TRY(stun_wr_u8(w, in->number));
+    mark->start = w->off;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_error_code_reason_end(
+    struct stun_wr *w, const struct stun_error_code *in,
+    struct stun_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return STUN_OK;
+}
+
 /* ---- message Fingerprint ------------------------------------------------ */
 
 STUN_INLINE bool stun_fingerprint_read(struct stun_rd *r,
@@ -429,6 +540,11 @@ STUN_INLINE stun_status stun_fingerprint_core_decode(
     if (!stun_fingerprint_read(&r, out) || r.off != r.end)
         return STUN_INVALID;
     return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_fingerprint_write(
+    struct stun_wr *w, const struct stun_fingerprint *in) {
+    return stun_wr_u32(w, in->crc);
 }
 
 #endif

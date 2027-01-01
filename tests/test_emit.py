@@ -282,12 +282,13 @@ class Output(unittest.TestCase):
     def test_only_used_primitives(self):
         _, core, c = generate("protocol p; message M { a: u16; }")
         self.assertIn("p_rd_u16", core)
-        self.assertIn("p_wr_u16", c)
+        self.assertIn("p_wr_u16", core)
         for absent in ("rd_u8", "rd_u32", "rd_cstr", "rd_rest", "wr_raw", "cstr_size",
-                       "p_span", "_view"):
+                       "p_span", "p_mark", "_view"):
             self.assertNotIn(absent, core + c)
         # The source includes the core header and does not repeat its primitives.
         self.assertNotIn("p_rd_u16(struct", c)
+        self.assertNotIn("p_wr_u16(struct", c)
 
     def test_constexpr_constants(self):
         h, _, _ = generate("protocol p; const PORT: u16 = 5351; const KEY: u32 = 0x2112A442;"
@@ -465,12 +466,26 @@ class Bpf(unittest.TestCase):
         h, core, _ = emit(proto)
         e = Emitter(proto)
         probe = [f'#include "{name}_core.h"',
-                 "int probe(const uint8_t *buf, size_t len) {", "    int n = 0;"]
+                 "int probe(const uint8_t *buf, size_t len, uint8_t *out) {",
+                 "    int n = 0;",
+                 f"    struct {name}_wr w = {{ out, 0, {name.upper()}_CAP }};"]
+        if e.core:
+            probe.append(f"    struct {name}_mark mark;")
         for st in proto.structs:
+            s = f"{name}_{st.name}"
             if st.is_message:
                 probe.append(f"    {{ struct {e.tname(st.name, True)} m; "
-                             f"n += {name}_{st.name}_core_decode(&m, buf, len); }}")
-        probe += ["    return n;", "}"]
+                             f"n += {s}_core_decode(&m, buf, len); }}")
+            # every writer, on a zeroed struct
+            probe.append(f"    {{ struct {s} v = {{}};")
+            if st.name not in e.core:
+                probe.append(f"      n += {s}_write(&w, &v);")
+            for op in st.ops:
+                if e.has_view(op):
+                    probe += [f"      n += {s}_{op.field}_begin(&w, &v, &mark);",
+                              f"      n += {s}_{op.field}_end(&w, &v, &mark);"]
+            probe.append("    }")
+        probe += ["    return n + (int)w.off;", "}"]
         with tempfile.TemporaryDirectory() as tmp:
             d = pathlib.Path(tmp)
             (d / f"{name}_gen.h").write_text(h)

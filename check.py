@@ -5,7 +5,7 @@ from schema import Schema, Struct, Field, Switch, Type
 BYTE_INTS = {"u8": 1, "u16": 2, "u32": 4}   # allowed as array elements
 
 # Identifiers the generated C uses for its own types, as <proto>_<name>.
-RESERVED_TYPES = {"status", "cstr", "bytes", "rd", "wr"}
+RESERVED_TYPES = {"status", "cstr", "bytes", "rd", "wr", "span", "mark"}
 # ... and for its own constants and macros, as <PROTO>_<NAME>.
 RESERVED_CONSTS = {"OK", "INVALID", "NOSPACE", "TRY", "CHECK", "CSTR", "GEN_H"}
 
@@ -120,6 +120,7 @@ class _Checker:
         self.enums = {}
         self.structs = {}
         self._open: dict[str, bool] = {}
+        self._views: dict[str, bool] = {}
 
     def err(self, line: int, msg: str) -> None:
         self.errors.append((line, msg))
@@ -207,6 +208,7 @@ class _Checker:
                 self.err(f.line, f"{st.name}.{f.name}: a {what} must be the last field")
             if named:
                 seen[f.name] = f
+        self.lengths_before_views(st, lengths)
         self.bit_groups(st)
         stored = [f for f in st.fields if isinstance(f, Switch) or
                   isinstance(f, Field) and f.name != "_" and f.const is None
@@ -269,6 +271,34 @@ class _Checker:
                                  f"'{lengths[t.count]}'")
             else:
                 lengths[t.count] = f.name
+
+    def lengths_before_views(self, st: Struct, lengths: dict) -> None:
+        """Encode writes a length as zero and fills it in once the array is
+        written, so nothing of variable size may come between them: the
+        array's end must know where its length is."""
+        at = {f.name: i for i, f in enumerate(st.fields)}
+        for length, array in lengths.items():
+            between = st.fields[at[length] + 1:at[array]]
+            for f in between:
+                if self.field_has_view(f):
+                    self.err(f.line, f"{st.name}.{f.name}: a variable-size field cannot come "
+                                     f"between length field '{length}' and '{array}'")
+
+    def field_has_view(self, f) -> bool:
+        if isinstance(f, Switch):
+            return any("_" in a.tags or self.type_has_view(a.type) for a in f.arms)
+        return self.type_has_view(f.type)
+
+    def type_has_view(self, t: Type) -> bool:
+        if t.name == "cstr" or t.is_array and not isinstance(t.count, int):
+            return True
+        return not t.is_array and t.name in self.structs and self.struct_has_view(t.name)
+
+    def struct_has_view(self, name: str) -> bool:
+        if name not in self._views:
+            self._views[name] = False  # guards against cycles, which cycles() reports
+            self._views[name] = any(self.field_has_view(f) for f in self.structs[name].fields)
+        return self._views[name]
 
     def bit_groups(self, st: Struct) -> None:
         """Consecutive integer fields are packed MSB-first into groups that

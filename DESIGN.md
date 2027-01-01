@@ -235,6 +235,9 @@ started as a hand-written target for the emitter.
   the helpers or other structs' triples field by field. A switch gets its
   own triple, `<struct>_<field>_read` etc., holding the C `switch`. A
   message's public `_decode`/`_encode`/`_encoded_size` wrap its triple.
+  Writers for structs without views live in the core header; a struct
+  holding a view has `_begin`/`_end` there for each such field, and its
+  `_write` in `_gen.c` calls them (see "BPF encoding" in the roadmap).
   Reads and writes are one statement per field, `<P>_CHECK(...)` and
   `<P>_TRY(...)`, so a bit group can take several statements. Only the
   message functions and list iterators are public. Only the primitives
@@ -550,49 +553,61 @@ points the attribute's `value` at. A BPF program cannot follow such a
 pointer, and the copy is what the rule above excludes. Encoding is
 therefore written from the outside in, through the caller's cursor:
 
-- *Open fields.* A field is open if `in` cannot hold its contents by
-  value: `u8[len]`, `u8[..]`, `cstr`, lists, and structs or switches
-  that contain one. Fixed-size fields, fixed structs, and switches whose
-  arms are all fixed are closed (STUN's Address is closed throughout).
-- *A struct with no open field* gets `<struct>_write(w, in)`, which
-  writes it whole.
-- *Every open field* gets `<struct>_<field>_begin(w, in, &open)` and
-  `<struct>_<field>_end(w, in, &open)`. Begin writes the closed fields
-  since the previous open one, with any length field for this one as
-  zero, and records in `open` where the contents start and where the
-  length goes. The caller then writes the contents with the same
-  cursor: nested `_write`s or `_begin`/`_end` pairs, list elements, or
-  bytes with `<p>_wr_raw`. End measures them, patches the length (or
+- *Fields holding a view* are the ones `in` cannot hold by value:
+  `u8[len]`, `u8[..]`, `cstr`, lists, and structs or switches that
+  contain one, the same fields that give decode its `_core` twins. The
+  rest, fixed-size fields, fixed structs and switches whose arms are all
+  fixed, are written from `in` (STUN's Address has no view at all).
+- *A struct with no view* gets `<struct>_write(w, in)`, which writes it
+  whole.
+- *Every field holding a view* gets `<struct>_<field>_begin(w, in,
+  &mark)` and `<struct>_<field>_end(w, in, &mark)`. Begin writes the
+  other fields since the previous such field, with this one's length
+  field as zero, and records in `mark` where the contents start and
+  where the length goes. The caller then writes the contents with the
+  same cursor: nested `_write`s or `_begin`/`_end` pairs, list elements,
+  or bytes with `<p>_wr_raw`. End measures them, fills in the length (or
   returns `INVALID` if it does not fit), writes the padding or a
-  `cstr`'s NUL, and, for the last open field, the closed fields after
-  it. Ends with nothing to do are generated anyway, so the caller's code
-  does not depend on the kind of field.
-- *Arguments.* `in` is the public struct; begin and end read only its
-  closed members. `struct <p>_open { size_t start; size_t length_at; }`
-  is the caller's: `start` is also where the caller finds the contents
-  afterwards, for instance to fill in a checksum.
+  `cstr`'s NUL (`INVALID` if the contents hold one), and, after the
+  last such field, the fields that follow it. Ends with nothing to do
+  are generated anyway, so the caller's code does not depend on the
+  kind of field.
+- *A length field is filled in by end, so nothing of variable size may
+  come between it and its array.* The checker rejects that (`n: u8; s:
+  cstr; d: u8[n];`): end would not know where the length went. No
+  example needs it.
+- *Arguments.* `in` is the public struct; begin and end read only the
+  members that are not views. `struct <p>_mark { size_t start; size_t
+  length_at; }` is the caller's: `start` is also where the caller finds
+  the contents afterwards, for instance to fill in a checksum.
 - *Order is the caller's job.* Calls must follow the schema's field
   order, with the chosen switch arm matching its tag. Nothing checks
   this at run time: a mistake writes wrong bytes, never out of bounds,
   because every write goes through the bounded cursor.
-- *The cursor* moves into `_core.h` as an index cursor,
+- *The cursor* is an index cursor in `_core.h`,
   `struct <p>_wr { uint8_t *buf; size_t off; size_t end; }`, masked with
   `<P>_AT` under `__bpf__` like the read cursor, with loops in place of
   `memcpy`, `memset` and `memchr`. Native builds keep the library calls:
   gcc does not turn the copy loop into `memcpy`, because the source may
   overlap the buffer, and encoded 25% slower with it. Under `__bpf__`
   the buffer must hold `<P>_CAP` bytes.
-- *The public encoder* is built on top: `<msg>_encode` calls begin,
-  writes each open field from its pointer view, and calls end, so its
-  API and output do not change. `_encoded_size` stays as it is.
-  Patching lengths instead of computing them first also makes native
-  encoding a single pass.
+- *Filling in a length* stores it when it fills its bit group, and ORs
+  it in when it shares the group with other fields. gcc encoded STUN a
+  quarter slower when every length was ORed in.
+- *The public encoder* is built on top: `<msg>_encode` writes each
+  field holding a view from its pointers between its begin and end, so
+  its API and output do not change. It still checks each length before
+  writing anything, so a length that cannot fit is `INVALID` whatever
+  the buffer's size; a NUL in a `cstr` is now found by end, so with too
+  small a buffer it can be `NOSPACE` instead. Views must not overlap
+  the output buffer, as `memcpy` requires. `_encoded_size` stays as it
+  is.
 
 For the STUN answer, with `TRY` returning on any status but `OK`:
 
 ```c
 struct stun_wire_wr w = { buf, 0, STUN_WIRE_CAP };
-struct stun_wire_open attributes, value;
+struct stun_wire_mark attributes, value;
 struct stun_wire_message m = { .type = STUN_WIRE_TYPE_BINDING_SUCCESS };
 memcpy(m.transaction_id, request.transaction_id, 12);
 TRY(stun_wire_message_attributes_begin(&w, &m, &attributes));
@@ -620,10 +635,12 @@ Steps:
 1. Done: the index write cursor in `_core.h`, with the public encoder
    on it. Encoding STUN's RFC 5769 request takes as long as before with
    gcc and a fifth less with clang.
-2. `_write` for structs with no open field, and `_begin`/`_end` for
-   open fields, in `_core.h`; the public encoder rebuilt on them.
-   Tests: encoding through the cursor API gives the same bytes as the
-   public encoder, and the BPF build check covers the encoders.
+2. Done: `_write` for structs with no view, and `_begin`/`_end` for
+   fields holding one, in `_core.h`, with the public encoder rebuilt on
+   them. The STUN example writes a response in place and compares it
+   with the public encoder's, and the BPF build check calls every
+   writer. Encoding the RFC 5769 request takes 5% longer than before
+   with gcc and a fifth less with clang.
 3. The STUN server's XDP program builds its answer with them.
 
 **Smaller items:**

@@ -7,7 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "stun_gen.h"
+#include "stun_core.h"
 
 static int failures;
 
@@ -358,12 +358,78 @@ static void test_values(void) {
     CHECK(stun_address_decode(&a, family3, sizeof family3) == STUN_INVALID);
 }
 
+static void test_encode_in_place(void) {
+    /* The response of test_encode_response without USERNAME, written in
+     * place through the core writers, as a BPF program would: nested
+     * values go straight into the output buffer, and lengths are filled in
+     * at each _end. It must match the public encoder byte for byte. */
+    struct stun_address addr = {
+        .family = STUN_FAMILY_IPV4,
+        .port = 32853,
+        .address.ipv4.addr = { 192, 0, 2, 1 },
+    };
+    struct stun_message m = {
+        .type = STUN_TYPE_BINDING_SUCCESS,
+        .transaction_id = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 },
+    };
+    xor_address(&addr, m.transaction_id);
+    struct stun_fingerprint fp = { 0 };
+
+    uint8_t out[128];
+    struct stun_wr w = { out, 0, sizeof out };
+    struct stun_mark attributes, value;
+    struct stun_attribute a = { .type = STUN_ATTRIBUTE_TYPE_SOFTWARE };
+    CHECK(stun_message_attributes_begin(&w, &m, &attributes) == STUN_OK);
+    CHECK(stun_attribute_value_begin(&w, &a, &value) == STUN_OK);
+    CHECK(stun_wr_raw(&w, "pktc", 4) == STUN_OK);
+    CHECK(stun_attribute_value_end(&w, &a, &value) == STUN_OK);
+    a.type = STUN_ATTRIBUTE_TYPE_XOR_MAPPED_ADDRESS;
+    CHECK(stun_attribute_value_begin(&w, &a, &value) == STUN_OK);
+    CHECK(stun_address_write(&w, &addr) == STUN_OK);
+    CHECK(stun_attribute_value_end(&w, &a, &value) == STUN_OK);
+    a.type = STUN_ATTRIBUTE_TYPE_FINGERPRINT;
+    CHECK(stun_attribute_value_begin(&w, &a, &value) == STUN_OK);
+    CHECK(stun_fingerprint_write(&w, &fp) == STUN_OK);
+    CHECK(stun_attribute_value_end(&w, &a, &value) == STUN_OK);
+    CHECK(stun_message_attributes_end(&w, &m, &attributes) == STUN_OK);
+    CHECK(w.off == 20 + 8 + 12 + 8);
+
+    /* The CRC covers the message up to FINGERPRINT, length included. */
+    fp.crc = crc32(out, value.start - 4) ^ 0x5354554e;
+    struct stun_wr at = { out, value.start, value.start + 4 };
+    CHECK(stun_fingerprint_write(&at, &fp) == STUN_OK);
+    struct stun_message back;
+    CHECK(stun_message_decode(&back, out, w.off) == STUN_OK);
+    CHECK(fingerprint_ok(out, &back));
+
+    uint8_t xaddr[STUN_ADDRESS_MAX_SIZE];
+    size_t xlen = 0, n = 0;
+    CHECK(stun_address_encode(&addr, xaddr, sizeof xaddr, &xlen) == STUN_OK);
+    uint8_t crc[4];
+    CHECK(stun_fingerprint_encode(&fp, crc, 4, &n) == STUN_OK);
+    const struct stun_attribute attrs[] = {
+        { STUN_ATTRIBUTE_TYPE_SOFTWARE, { (const uint8_t *)"pktc", 4 } },
+        { STUN_ATTRIBUTE_TYPE_XOR_MAPPED_ADDRESS, { xaddr, xlen } },
+        { STUN_ATTRIBUTE_TYPE_FINGERPRINT, { crc, 4 } },
+    };
+    m.attributes = (struct stun_attribute_list){ .items = attrs, .count = 3 };
+    uint8_t want[128];
+    CHECK(stun_message_encode(&m, want, sizeof want, &n) == STUN_OK);
+    CHECK(n == w.off && memcmp(out, want, n) == 0);
+
+    /* Out of room partway: the writer that runs out says so. */
+    struct stun_wr small = { out, 0, 22 };
+    CHECK(stun_message_attributes_begin(&small, &m, &attributes) == STUN_OK);
+    CHECK(stun_attribute_value_begin(&small, &a, &value) == STUN_NOSPACE);
+}
+
 int main(void) {
     test_request();
     test_responses();
     test_long_term();
     test_framing();
     test_encode_response();
+    test_encode_in_place();
     test_values();
     if (failures != 0) {
         fprintf(stderr, "%d failure(s)\n", failures);

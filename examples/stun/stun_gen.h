@@ -159,7 +159,8 @@ constexpr size_t STUN_FINGERPRINT_MAX_SIZE = 4;
 stun_status stun_message_decode(struct stun_message *out, const uint8_t *buf,
                                 size_t len);
 
-/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 stun_status stun_message_encode(const struct stun_message *in, uint8_t *buf,
                                 size_t cap, size_t *written);
 
@@ -171,7 +172,8 @@ size_t stun_message_encoded_size(const struct stun_message *in);
 stun_status stun_address_decode(struct stun_address *out, const uint8_t *buf,
                                 size_t len);
 
-/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 stun_status stun_address_encode(const struct stun_address *in, uint8_t *buf,
                                 size_t cap, size_t *written);
 
@@ -183,7 +185,8 @@ size_t stun_address_encoded_size(const struct stun_address *in);
 stun_status stun_error_code_decode(struct stun_error_code *out,
                                    const uint8_t *buf, size_t len);
 
-/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 stun_status stun_error_code_encode(const struct stun_error_code *in,
                                    uint8_t *buf, size_t cap, size_t *written);
 
@@ -195,7 +198,8 @@ size_t stun_error_code_encoded_size(const struct stun_error_code *in);
 stun_status stun_fingerprint_decode(struct stun_fingerprint *out,
                                     const uint8_t *buf, size_t len);
 
-/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On STUN_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 stun_status stun_fingerprint_encode(const struct stun_fingerprint *in,
                                     uint8_t *buf, size_t cap, size_t *written);
 

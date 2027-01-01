@@ -173,6 +173,11 @@ class Invalid(unittest.TestCase):
     def test_length_field_later(self):
         self.assertError(HEADER + "message M { d: u8[n]; n: u8; }", "declared earlier")
 
+    def test_view_between_length_and_array(self):
+        self.assertError(HEADER + "message M { n: u8; s: cstr; d: u8[n]; }",
+                         "cannot come between", 2)
+        self.assertEqual(errors(HEADER + "message M { n: u8; k: u8[4]; d: u8[n]; }"), [])
+
     def test_length_field_not_int(self):
         self.assertError(HEADER + "message M { n: cstr; d: u8[n]; }", "must be an unsigned")
 

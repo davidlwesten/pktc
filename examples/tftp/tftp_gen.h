@@ -111,7 +111,8 @@ constexpr size_t TFTP_PACKET_MIN_SIZE = 2;
 tftp_status tftp_packet_decode(struct tftp_packet *out, const uint8_t *buf,
                                size_t len);
 
-/* Encode into buf[0..cap). On TFTP_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On TFTP_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 tftp_status tftp_packet_encode(const struct tftp_packet *in, uint8_t *buf,
                                size_t cap, size_t *written);
 

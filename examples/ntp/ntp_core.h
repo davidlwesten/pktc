@@ -59,6 +59,13 @@ struct ntp_span {
     size_t len;
 };
 
+/* A field being written in place, between its _begin and _end: its contents
+ * start at start, and its length, if it has one, goes at length_at. */
+struct ntp_mark {
+    size_t start;
+    size_t length_at;
+};
+
 NTP_INLINE size_t ntp_rd_left(const struct ntp_rd *r) {
     return r->end - r->off;
 }
@@ -169,8 +176,8 @@ NTP_INLINE ntp_status ntp_wr_u32(struct ntp_wr *w, uint32_t v) {
     return NTP_OK;
 }
 
-NTP_INLINE ntp_status ntp_wr_raw(struct ntp_wr *w, const void *src,
-                                  size_t n) {
+NTP_INLINE ntp_status ntp_wr_raw(struct ntp_wr *w,
+                                  const void *restrict src, size_t n) {
     if (ntp_wr_left(w) < n)
         return NTP_NOSPACE;
 #ifdef __bpf__
@@ -200,6 +207,15 @@ NTP_INLINE ntp_status ntp_wr_zero(struct ntp_wr *w, size_t n) {
 #endif
     w->off += n;
     return NTP_OK;
+}
+
+/* Sets the n bytes at at to v, big-endian: fills in a length field that was
+ * written as zero. */
+NTP_INLINE void ntp_wr_put(struct ntp_wr *w, size_t at, uint32_t v,
+                           size_t n) {
+    uint8_t *buf = w->buf;
+    for (size_t i = 0; i < n; i++)
+        *ntp_wr_at(buf, at, i) = (uint8_t)(v >> 8 * (n - 1 - i));
 }
 
 /* The low `bits` bits of v as a two's complement integer. */
@@ -234,12 +250,24 @@ NTP_INLINE bool ntp_short_read(struct ntp_rd *r, struct ntp_short *out) {
     return ntp_rd_u16(r, &out->fraction);
 }
 
+NTP_INLINE ntp_status ntp_short_write(struct ntp_wr *w,
+                                      const struct ntp_short *in) {
+    NTP_TRY(ntp_wr_u16(w, in->seconds));
+    return ntp_wr_u16(w, in->fraction);
+}
+
 /* ---- struct Timestamp --------------------------------------------------- */
 
 NTP_INLINE bool ntp_timestamp_read(struct ntp_rd *r,
                                    struct ntp_timestamp *out) {
     NTP_CHECK(ntp_rd_u32(r, &out->seconds));
     return ntp_rd_u32(r, &out->fraction);
+}
+
+NTP_INLINE ntp_status ntp_timestamp_write(struct ntp_wr *w,
+                                          const struct ntp_timestamp *in) {
+    NTP_TRY(ntp_wr_u32(w, in->seconds));
+    return ntp_wr_u32(w, in->fraction);
 }
 
 /* ---- struct Time -------------------------------------------------------- */
@@ -277,6 +305,32 @@ NTP_INLINE bool ntp_time_read(struct ntp_rd *r, struct ntp_time_core *out) {
     return ntp_rd_rest(r, &out->extensions);
 }
 
+NTP_INLINE ntp_status ntp_time_extensions_begin(struct ntp_wr *w,
+                                                const struct ntp_time *in,
+                                                struct ntp_mark *mark) {
+    NTP_TRY(ntp_wr_u8(w, in->stratum));
+    NTP_TRY(ntp_wr_u8(w, (uint8_t)in->poll));
+    NTP_TRY(ntp_wr_u8(w, (uint8_t)in->precision));
+    NTP_TRY(ntp_short_write(w, &in->root_delay));
+    NTP_TRY(ntp_short_write(w, &in->root_dispersion));
+    NTP_TRY(ntp_wr_raw(w, in->reference_id, 4));
+    NTP_TRY(ntp_timestamp_write(w, &in->reference));
+    NTP_TRY(ntp_timestamp_write(w, &in->origin));
+    NTP_TRY(ntp_timestamp_write(w, &in->receive));
+    NTP_TRY(ntp_timestamp_write(w, &in->transmit));
+    mark->start = w->off;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_time_extensions_end(struct ntp_wr *w,
+                                              const struct ntp_time *in,
+                                              struct ntp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return NTP_OK;
+}
+
 /* ---- struct Control ----------------------------------------------------- */
 
 /* Control with offsets into the decoded buffer for views. */
@@ -310,6 +364,57 @@ NTP_INLINE bool ntp_control_read(struct ntp_rd *r,
     NTP_CHECK(ntp_rd_bytes(r, &out->data, data_len));
     NTP_CHECK(ntp_rd_skip(r, ntp_pad_len(data_len, 4)));
     return ntp_rd_rest(r, &out->authenticator);
+}
+
+NTP_INLINE ntp_status ntp_control_data_begin(struct ntp_wr *w,
+                                             const struct ntp_control *in,
+                                             struct ntp_mark *mark) {
+    if (in->response > 0x1)
+        return NTP_INVALID;
+    if (in->error > 0x1)
+        return NTP_INVALID;
+    if (in->more > 0x1)
+        return NTP_INVALID;
+    if (in->opcode > 0x1f)
+        return NTP_INVALID;
+    NTP_TRY(ntp_wr_u8(w, (uint8_t)(((uint8_t)in->response << 7) |
+                                   ((uint8_t)in->error << 6) |
+                                   ((uint8_t)in->more << 5) | in->opcode)));
+    NTP_TRY(ntp_wr_u16(w, in->sequence));
+    NTP_TRY(ntp_wr_u16(w, in->status));
+    NTP_TRY(ntp_wr_u16(w, in->association_id));
+    NTP_TRY(ntp_wr_u16(w, in->offset));
+    mark->length_at = w->off;
+    NTP_TRY(ntp_wr_zero(w, 2));
+    mark->start = w->off;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_control_data_end(struct ntp_wr *w,
+                                           const struct ntp_control *in,
+                                           struct ntp_mark *mark) {
+    (void)in;
+    size_t len = w->off - mark->start;
+    if (len > 0xffff)
+        return NTP_INVALID;
+    ntp_wr_put(w, mark->length_at, (uint32_t)len, 2);
+    NTP_TRY(ntp_wr_zero(w, ntp_pad_len(len, 4)));
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_control_authenticator_begin(
+    struct ntp_wr *w, const struct ntp_control *in, struct ntp_mark *mark) {
+    (void)in;
+    mark->start = w->off;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_control_authenticator_end(
+    struct ntp_wr *w, const struct ntp_control *in, struct ntp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
+    return NTP_OK;
 }
 
 /* ---- message Packet ----------------------------------------------------- */
@@ -365,6 +470,30 @@ NTP_INLINE ntp_status ntp_packet_core_decode(struct ntp_packet_core *out,
     /* The message must account for every byte of the input. */
     if (!ntp_packet_read(&r, out) || r.off != r.end)
         return NTP_INVALID;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_packet_body_begin(struct ntp_wr *w,
+                                            const struct ntp_packet *in,
+                                            struct ntp_mark *mark) {
+    if (in->leap > 0x3)
+        return NTP_INVALID;
+    if (in->version > 0x7)
+        return NTP_INVALID;
+    if (in->mode > 0x7)
+        return NTP_INVALID;
+    NTP_TRY(ntp_wr_u8(w, (uint8_t)(((uint8_t)in->leap << 6) |
+                                   ((uint8_t)in->version << 3) | in->mode)));
+    mark->start = w->off;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_packet_body_end(struct ntp_wr *w,
+                                          const struct ntp_packet *in,
+                                          struct ntp_mark *mark) {
+    (void)w;
+    (void)in;
+    (void)mark;
     return NTP_OK;
 }
 

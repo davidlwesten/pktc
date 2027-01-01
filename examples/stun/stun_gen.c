@@ -20,12 +20,13 @@ static void stun_attribute_view(const uint8_t *base,
 
 static stun_status stun_attribute_write(struct stun_wr *w,
                                         const struct stun_attribute *in) {
-    STUN_TRY(stun_wr_u16(w, in->type));
+    struct stun_mark mark;
     if (in->value.len > 0xffff)
         return STUN_INVALID;
-    STUN_TRY(stun_wr_u16(w, (uint16_t)(in->value.len)));
+    STUN_TRY(stun_attribute_value_begin(w, in, &mark));
     STUN_TRY(stun_wr_raw(w, in->value.ptr, in->value.len));
-    return stun_wr_zero(w, stun_pad_len(in->value.len, 4));
+    STUN_TRY(stun_attribute_value_end(w, in, &mark));
+    return STUN_OK;
 }
 
 static size_t stun_attribute_size(const struct stun_attribute *in) {
@@ -96,16 +97,13 @@ static void stun_message_view(const uint8_t *base,
 
 static stun_status stun_message_write(struct stun_wr *w,
                                       const struct stun_message *in) {
-    if (in->type > 0x3fff)
+    struct stun_mark mark;
+    if (stun_attribute_list_size(&in->attributes) > 0xffff)
         return STUN_INVALID;
-    STUN_TRY(stun_wr_u16(w, (uint16_t)(in->type)));
-    size_t attributes_len = stun_attribute_list_size(&in->attributes);
-    if (attributes_len > 0xffff)
-        return STUN_INVALID;
-    STUN_TRY(stun_wr_u16(w, (uint16_t)(attributes_len)));
-    STUN_TRY(stun_wr_u32(w, (uint32_t)(0x2112a442)));
-    STUN_TRY(stun_wr_raw(w, in->transaction_id, 12));
-    return stun_attribute_list_write(w, &in->attributes);
+    STUN_TRY(stun_message_attributes_begin(w, in, &mark));
+    STUN_TRY(stun_attribute_list_write(w, &in->attributes));
+    STUN_TRY(stun_message_attributes_end(w, in, &mark));
+    return STUN_OK;
 }
 
 static size_t stun_message_size(const struct stun_message *in) {
@@ -135,11 +133,6 @@ size_t stun_message_encoded_size(const struct stun_message *in) {
 
 /* ---- struct Ipv4 -------------------------------------------------------- */
 
-static stun_status stun_ipv4_write(struct stun_wr *w,
-                                   const struct stun_ipv4 *in) {
-    return stun_wr_raw(w, in->addr, 4);
-}
-
 static size_t stun_ipv4_size(const struct stun_ipv4 *in) {
     (void)in;
     return 4;
@@ -147,29 +140,12 @@ static size_t stun_ipv4_size(const struct stun_ipv4 *in) {
 
 /* ---- struct Ipv6 -------------------------------------------------------- */
 
-static stun_status stun_ipv6_write(struct stun_wr *w,
-                                   const struct stun_ipv6 *in) {
-    return stun_wr_raw(w, in->addr, 16);
-}
-
 static size_t stun_ipv6_size(const struct stun_ipv6 *in) {
     (void)in;
     return 16;
 }
 
 /* ---- message Address ---------------------------------------------------- */
-
-static stun_status stun_address_address_write(struct stun_wr *w,
-                                              const struct stun_address *in) {
-    switch (in->family) {
-    case STUN_FAMILY_IPV4:
-        return stun_ipv4_write(w, &in->address.ipv4);
-    case STUN_FAMILY_IPV6:
-        return stun_ipv6_write(w, &in->address.ipv6);
-    default:
-        return STUN_INVALID; /* unknown tag */
-    }
-}
 
 static size_t stun_address_address_size(const struct stun_address *in) {
     switch (in->family) {
@@ -180,14 +156,6 @@ static size_t stun_address_address_size(const struct stun_address *in) {
     default:
         return 0; /* unknown tag: encode fails */
     }
-}
-
-static stun_status stun_address_write(struct stun_wr *w,
-                                      const struct stun_address *in) {
-    STUN_TRY(stun_wr_zero(w, 1));
-    STUN_TRY(stun_wr_u8(w, in->family));
-    STUN_TRY(stun_wr_u16(w, in->port));
-    return stun_address_address_write(w, in);
 }
 
 static size_t stun_address_size(const struct stun_address *in) {
@@ -224,11 +192,11 @@ static void stun_error_code_view(const uint8_t *base,
 
 static stun_status stun_error_code_write(struct stun_wr *w,
                                          const struct stun_error_code *in) {
-    if (in->class > 0x7)
-        return STUN_INVALID;
-    STUN_TRY(stun_wr_u24(w, (uint32_t)(in->class)));
-    STUN_TRY(stun_wr_u8(w, in->number));
-    return stun_wr_raw(w, in->reason.ptr, in->reason.len);
+    struct stun_mark mark;
+    STUN_TRY(stun_error_code_reason_begin(w, in, &mark));
+    STUN_TRY(stun_wr_raw(w, in->reason.ptr, in->reason.len));
+    STUN_TRY(stun_error_code_reason_end(w, in, &mark));
+    return STUN_OK;
 }
 
 static size_t stun_error_code_size(const struct stun_error_code *in) {
@@ -257,11 +225,6 @@ size_t stun_error_code_encoded_size(const struct stun_error_code *in) {
 }
 
 /* ---- message Fingerprint ------------------------------------------------ */
-
-static stun_status stun_fingerprint_write(struct stun_wr *w,
-                                          const struct stun_fingerprint *in) {
-    return stun_wr_u32(w, in->crc);
-}
 
 static size_t stun_fingerprint_size(const struct stun_fingerprint *in) {
     (void)in;

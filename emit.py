@@ -264,7 +264,8 @@ class Emitter:
             sig(f"{p}_status {m}_decode",
                 [f"struct {m} *out", "const uint8_t *buf", "size_t len"], ";"),
             "",
-            f"/* Encode into buf[0..cap). On {self.P}_OK, *written is the encoded length. */",
+            f"/* Encode into buf[0..cap). On {self.P}_OK, *written is the encoded length.",
+            " * Views in *in must not overlap buf. */",
             sig(f"{p}_status {m}_encode",
                 [f"const struct {m} *in", "uint8_t *buf", "size_t cap", "size_t *written"], ";"),
             "",
@@ -312,7 +313,7 @@ class Emitter:
                self.t(H_CORE_MACROS),
                rule("wire primitives"), "", self.t(C_RD_CURSOR), self.t(C_WR_CURSOR)]
         if self.core:
-            out.append(self.t(C_SPAN))
+            out += [self.t(C_SPAN), self.t(C_MARK)]
         out += [texts for k, texts in self.primitive_texts() if k in used]
         out += [body, "#endif"]
         return "\n".join(out).rstrip("\n") + "\n", used
@@ -331,7 +332,72 @@ class Emitter:
                 *finish(lines, f"{P}_CHECK", "    return true;"), "}", ""]
         if st.is_message:
             out.append(self.core_message(st))
+        out += self.core_encode(st)
         return "\n".join(out)
+
+    def core_encode(self, st: StructDecl) -> list[str]:
+        """Writers for st: _write if no field holds a view, else _begin and
+        _end for each field that does, writing the other fields around
+        them."""
+        p, P, s = self.p, self.P, f"{self.p}_{st.name}"
+        out = [self.dispatch_write(st, op, core=True) for op in st.ops
+               if isinstance(op, Dispatch) and not self.has_view(op)]
+        if st.name not in self.core:
+            lines = [l for op in st.ops for l in self.write(op, st)]
+            out += [sig(f"{P}_INLINE {p}_status {s}_write",
+                        [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
+                    *finish(lines or ["    (void)w;", "    (void)in;"], f"{P}_TRY",
+                            f"    return {P}_OK;"), "}", ""]
+            return out
+        views = [i for i, op in enumerate(st.ops) if self.has_view(op)]
+        params = [f"struct {p}_wr *w", f"const struct {s} *in", f"struct {p}_mark *mark"]
+        prev = -1
+        for n, i in enumerate(views):
+            op = st.ops[i]
+            lines = []
+            for j in range(prev + 1, i):
+                other = st.ops[j]
+                if isinstance(other, Group) and any(b.length_of == op.field
+                                                    for b in other.bits):
+                    lines.append("    mark->length_at = w->off;")
+                lines += self.write(other, st, lengths=False)
+            lines.append("    mark->start = w->off;")
+            out += [sig(f"{P}_INLINE {p}_status {s}_{op.field}_begin", params, " {"),
+                    *self.unused(lines), f"    return {P}_OK;", "}", ""]
+            lines = self.end_lines(st, op)
+            if n == len(views) - 1:
+                lines += [l for j in range(i + 1, len(st.ops))
+                          for l in self.write(st.ops[j], st)]
+            out += [sig(f"{P}_INLINE {p}_status {s}_{op.field}_end", params, " {"),
+                    *self.unused(lines), f"    return {P}_OK;", "}", ""]
+            prev = i
+        return out
+
+    def unused(self, lines: list[str]) -> list[str]:
+        """lines, after a (void) for each writer parameter they do not use."""
+        used = " ".join(lines)
+        return [f"    (void){v};" for v in ("w", "in", "mark")
+                if not re.search(rf"\b{v}\b", used)] + lines
+
+    def end_lines(self, st: StructDecl, op) -> list[str]:
+        """What _end does for a field holding a view: fill in its length,
+        then write its padding or NUL."""
+        p, P, T = self.p, self.P, f"    {self.P}_TRY"
+        if isinstance(op, Cstr):
+            return [f"{T}({p}_wr_nul(w, mark->start));"]
+        if not isinstance(op, Bytes) and not (isinstance(op, List) and op.sized):
+            return []
+        group, bits = next((g, b) for g in st.ops if isinstance(g, Group)
+                           for b in g.bits if b.length_of == op.field)
+        value = f"(uint32_t)len << {bits.shift}" if bits.shift else "(uint32_t)len"
+        lines = ["    size_t len = w->off - mark->start;",
+                 f"    if (len > {hex((1 << bits.width) - 1)})",
+                 f"        return {P}_INVALID;",
+                 f"    {p}_wr_{'put' if bits.width == 8 * group.size else 'or'}"
+                 f"(w, mark->length_at, {value}, {group.size});"]
+        if isinstance(op, Bytes) and op.pad > 1:
+            lines.append(f"{T}({p}_wr_zero(w, {p}_pad_len(len, {op.pad})));")
+        return lines
 
     def core_dispatch(self, st: StructDecl, d: Dispatch) -> str:
         p = self.p
@@ -413,14 +479,16 @@ class Emitter:
                     *self.view_body(st), "}", ""]
         for op in st.ops:
             if isinstance(op, Dispatch):
-                out.append(self.c_dispatch(st, op))
+                if self.has_view(op):
+                    out.append(self.dispatch_write(st, op, core=False))
+                out.append(self.dispatch_size(st, op))
 
-        lines = []
-        for op in st.ops:
-            lines += self.write(op, st)
-        out += [sig(f"static {p}_status {s}_write",
-                    [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
-                *finish(lines, f"{P}_TRY", f"    return {P}_OK;"), "}", ""]
+        if st.name in self.core:
+            out += [sig(f"static {p}_status {s}_write",
+                        [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
+                    f"    struct {p}_mark mark;",
+                    *[l for op in st.ops if self.has_view(op) for l in self.write_view(op, st)],
+                    f"    return {P}_OK;", "}", ""]
 
         out += [sig(f"static size_t {s}_size", [f"const struct {s} *in"], " {"),
                 *self.size_body(st), "}", ""]
@@ -497,19 +565,14 @@ class Emitter:
                              f"{render_int(b.const)});")
         return lines
 
-    def write(self, op, st: StructDecl) -> list[str]:
+    def write(self, op, st: StructDecl, lengths: bool = True) -> list[str]:
+        """Write op, a field holding no view, from in. Without lengths,
+        length fields are written as zero, for _end to fill in. Fields
+        holding views are written by write_view."""
         p, T = self.p, f"    {self.P}_TRY"
         match op:
             case Group():
-                return self.write_group(op, st)
-            case Cstr():
-                return [f"{T}({p}_wr_cstr(w, &in->{op.field}));"]
-            case Rest() | Bytes():
-                v = f"in->{op.field}"
-                lines = [f"{T}({p}_wr_raw(w, {v}.ptr, {v}.len));"]
-                if isinstance(op, Bytes) and op.pad > 1:
-                    lines.append(f"{T}({p}_wr_zero(w, {p}_pad_len({v}.len, {op.pad})));")
-                return lines
+                return self.write_group(op, st, lengths)
             case Fixed(field=None):
                 return [f"{T}({p}_wr_zero(w, {op.elem * op.count}));"]
             case Fixed(elem=1):
@@ -519,16 +582,40 @@ class Emitter:
                         f"    {T}({p}_wr_u{8 * op.elem}(w, in->{op.field}[i]));"]
             case Sub():
                 return [f"{T}({p}_{op.struct}_write(w, &in->{op.field}));"]
-            case List():
-                return [f"{T}({p}_{op.elem}_list_write(w, &in->{op.field}));"]
             case Dispatch():
                 return [f"{T}({p}_{st.name}_{op.field}_write(w, in));"]
         raise AssertionError(op)
 
-    def write_group(self, g: Group, st: StructDecl) -> list[str]:
+    def write_view(self, op, st: StructDecl) -> list[str]:
+        """Write a field holding a view from its pointers, between its
+        _begin and _end. A length that cannot fit is INVALID before
+        anything is written, as is a NUL in a cstr."""
+        p, P, T = self.p, self.P, f"    {self.P}_TRY"
+        f, s = op.field, f"{p}_{st.name}"
+        lines = []
+        match op:
+            case Cstr() | Rest() | Bytes():
+                body = [f"{T}({p}_wr_raw(w, in->{f}.ptr, in->{f}.len));"]
+            case List():
+                body = [f"{T}({p}_{op.elem}_list_write(w, &in->{f}));"]
+            case Sub():
+                body = [f"{T}({p}_{op.struct}_write(w, &in->{f}));"]
+            case Dispatch():
+                body = [f"{T}({s}_{f}_write(w, in));"]
+        if isinstance(op, Bytes) or isinstance(op, List) and op.sized:
+            bits = next(b for g in st.ops if isinstance(g, Group)
+                        for b in g.bits if b.length_of == f)
+            n = f"in->{f}.len" if isinstance(op, Bytes) else f"{p}_{op.elem}_list_size(&in->{f})"
+            lines += [f"    if ({n} > {hex((1 << bits.width) - 1)})",
+                      f"        return {P}_INVALID;"]
+        return [*lines, f"{T}({s}_{f}_begin(w, in, &mark));", *body,
+                f"{T}({s}_{f}_end(w, in, &mark));"]
+
+    def write_group(self, g: Group, st: StructDecl, lengths: bool = True) -> list[str]:
         p, P, T = self.p, self.P, f"    {self.P}_TRY"
         total, wr, ct = 8 * g.size, f"{p}_wr_u{8 * g.size}", c_uint(8 * g.size)
-        if all(b.field is None and b.const is None and b.length_of is None for b in g.bits):
+        if all(b.field is None and b.const is None and
+               (b.length_of is None or not lengths) for b in g.bits):
             return [f"{T}({p}_wr_zero(w, {g.size}));"]
         b = g.bits[0]
         if len(g.bits) == 1 and b.field is not None and b.width == c_bits(b.width):
@@ -544,6 +631,8 @@ class Emitter:
             if b.field is not None:
                 value = f"in->{b.field}"
                 fits = b.width == c_bits(b.width)  # the C type cannot hold too large a value
+            elif b.length_of is not None and not lengths:
+                continue
             elif b.length_of in lists:
                 value = f"{b.length_of}_len"
                 lines.append(f"    size_t {value} = "
@@ -656,24 +745,26 @@ class Emitter:
             lines.append(f"        return {call.format(m=a.member, s=a.struct)};")
         return lines + ["    default:", f"        {default}", "    }", "}", ""]
 
-    def c_dispatch(self, st: StructDecl, d: Dispatch) -> str:
+    def dispatch_write(self, st: StructDecl, d: Dispatch, core: bool) -> str:
         p, P = self.p, self.P
         s, fn = f"{p}_{st.name}", f"{p}_{st.name}_{d.field}"
         u = f"{d.field}.unknown"
-        if d.fallback:
-            defaults = (f"return {p}_wr_raw(w, in->{u}.ptr, in->{u}.len);",
-                        f"return in->{u}.len;")
-        else:
-            defaults = (f"return {P}_INVALID; /* unknown tag */",
-                        "return 0; /* unknown tag: encode fails */")
+        default = (f"return {p}_wr_raw(w, in->{u}.ptr, in->{u}.len);" if d.fallback
+                   else f"return {P}_INVALID; /* unknown tag */")
+        head = f"{P}_INLINE" if core else "static"
         return "\n".join([
-            sig(f"static {p}_status {fn}_write", [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
+            sig(f"{head} {p}_status {fn}_write", [f"struct {p}_wr *w", f"const struct {s} *in"], " {"),
             f"    switch (in->{d.tag}) {{",
-            *self.cases(d, f"{p}_{{s}}_write(w, &in->{d.field}.{{m}})", defaults[0]),
+            *self.cases(d, f"{p}_{{s}}_write(w, &in->{d.field}.{{m}})", default)])
+
+    def dispatch_size(self, st: StructDecl, d: Dispatch) -> str:
+        p, s, fn = self.p, f"{self.p}_{st.name}", f"{self.p}_{st.name}_{d.field}"
+        default = (f"return in->{d.field}.unknown.len;" if d.fallback
+                   else "return 0; /* unknown tag: encode fails */")
+        return "\n".join([
             sig(f"static size_t {fn}_size", [f"const struct {s} *in"], " {"),
             f"    switch (in->{d.tag}) {{",
-            *self.cases(d, f"{p}_{{s}}_size(&in->{d.field}.{{m}})", defaults[1]),
-        ])
+            *self.cases(d, f"{p}_{{s}}_size(&in->{d.field}.{{m}})", default)])
 
     def c_list(self, st: StructDecl) -> str:
         p, s = self.p, f"{self.p}_{st.name}"
@@ -1187,6 +1278,15 @@ struct ${p}_wr {
 };
 """
 
+C_MARK = """\
+/* A field being written in place, between its _begin and _end: its contents
+ * start at start, and its length, if it has one, goes at length_at. */
+struct ${p}_mark {
+    size_t start;
+    size_t length_at;
+};
+"""
+
 C_SPAN = """\
 /* A view decoded from buf, as an offset into it and a length. */
 struct ${p}_span {
@@ -1377,8 +1477,8 @@ ${P}_INLINE ${p}_status ${p}_wr_u32(struct ${p}_wr *w, uint32_t v) {
 }
 """),
     ("wr_raw", """\
-${P}_INLINE ${p}_status ${p}_wr_raw(struct ${p}_wr *w, const void *src,
-                                  size_t n) {
+${P}_INLINE ${p}_status ${p}_wr_raw(struct ${p}_wr *w,
+                                  const void *restrict src, size_t n) {
     if (${p}_wr_left(w) < n)
         return ${P}_NOSPACE;
 #ifdef __bpf__
@@ -1411,20 +1511,38 @@ ${P}_INLINE ${p}_status ${p}_wr_zero(struct ${p}_wr *w, size_t n) {
     return ${P}_OK;
 }
 """),
-    ("wr_cstr", """\
-${P}_INLINE ${p}_status ${p}_wr_cstr(struct ${p}_wr *w,
-                                   const struct ${p}_cstr *v) {
+    ("wr_or", """\
+/* ORs v into the n bytes at at, big-endian: fills in a length field that
+ * shares its bytes with other fields and was written as zero. gcc encodes
+ * measurably slower with it than with wr_put. */
+${P}_INLINE void ${p}_wr_or(struct ${p}_wr *w, size_t at, uint32_t v,
+                          size_t n) {
+    uint8_t *buf = w->buf;
+    for (size_t i = 0; i < n; i++)
+        *${p}_wr_at(buf, at, i) |= (uint8_t)(v >> 8 * (n - 1 - i));
+}
+"""),
+    ("wr_put", """\
+/* Sets the n bytes at at to v, big-endian: fills in a length field that was
+ * written as zero. */
+${P}_INLINE void ${p}_wr_put(struct ${p}_wr *w, size_t at, uint32_t v,
+                           size_t n) {
+    uint8_t *buf = w->buf;
+    for (size_t i = 0; i < n; i++)
+        *${p}_wr_at(buf, at, i) = (uint8_t)(v >> 8 * (n - 1 - i));
+}
+"""),
+    ("wr_nul", """\
+/* Ends a cstr written from start: it must hold no NUL of its own. */
+${P}_INLINE ${p}_status ${p}_wr_nul(struct ${p}_wr *w, size_t start) {
 #ifdef __bpf__
-    for (size_t i = 0; i < v->len; i++)
-        if (v->ptr[i] == 0)
+    for (size_t i = start; i < w->off; i++)
+        if (*${p}_wr_at(w->buf, i, 0) == 0)
             return ${P}_INVALID;
 #else
-    if (v->len != 0 && memchr(v->ptr, 0, v->len) != NULL)
+    if (memchr(w->buf + start, 0, w->off - start) != NULL)
         return ${P}_INVALID;
 #endif
-    if (${p}_wr_left(w) < v->len + 1)
-        return ${P}_NOSPACE;
-    ${p}_wr_raw(w, v->ptr, v->len);
     return ${p}_wr_u8(w, 0);
 }
 """),

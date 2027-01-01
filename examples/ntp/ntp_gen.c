@@ -10,24 +10,12 @@ static const uint8_t *ntp_ptr(const uint8_t *base, size_t off) {
 
 /* ---- struct Short ------------------------------------------------------- */
 
-static ntp_status ntp_short_write(struct ntp_wr *w,
-                                  const struct ntp_short *in) {
-    NTP_TRY(ntp_wr_u16(w, in->seconds));
-    return ntp_wr_u16(w, in->fraction);
-}
-
 static size_t ntp_short_size(const struct ntp_short *in) {
     (void)in;
     return 4;
 }
 
 /* ---- struct Timestamp --------------------------------------------------- */
-
-static ntp_status ntp_timestamp_write(struct ntp_wr *w,
-                                      const struct ntp_timestamp *in) {
-    NTP_TRY(ntp_wr_u32(w, in->seconds));
-    return ntp_wr_u32(w, in->fraction);
-}
 
 static size_t ntp_timestamp_size(const struct ntp_timestamp *in) {
     (void)in;
@@ -54,17 +42,11 @@ static void ntp_time_view(const uint8_t *base, const struct ntp_time_core *in,
 }
 
 static ntp_status ntp_time_write(struct ntp_wr *w, const struct ntp_time *in) {
-    NTP_TRY(ntp_wr_u8(w, in->stratum));
-    NTP_TRY(ntp_wr_u8(w, (uint8_t)in->poll));
-    NTP_TRY(ntp_wr_u8(w, (uint8_t)in->precision));
-    NTP_TRY(ntp_short_write(w, &in->root_delay));
-    NTP_TRY(ntp_short_write(w, &in->root_dispersion));
-    NTP_TRY(ntp_wr_raw(w, in->reference_id, 4));
-    NTP_TRY(ntp_timestamp_write(w, &in->reference));
-    NTP_TRY(ntp_timestamp_write(w, &in->origin));
-    NTP_TRY(ntp_timestamp_write(w, &in->receive));
-    NTP_TRY(ntp_timestamp_write(w, &in->transmit));
-    return ntp_wr_raw(w, in->extensions.ptr, in->extensions.len);
+    struct ntp_mark mark;
+    NTP_TRY(ntp_time_extensions_begin(w, in, &mark));
+    NTP_TRY(ntp_wr_raw(w, in->extensions.ptr, in->extensions.len));
+    NTP_TRY(ntp_time_extensions_end(w, in, &mark));
+    return NTP_OK;
 }
 
 static size_t ntp_time_size(const struct ntp_time *in) {
@@ -99,27 +81,16 @@ static void ntp_control_view(const uint8_t *base,
 
 static ntp_status ntp_control_write(struct ntp_wr *w,
                                     const struct ntp_control *in) {
-    if (in->response > 0x1)
-        return NTP_INVALID;
-    if (in->error > 0x1)
-        return NTP_INVALID;
-    if (in->more > 0x1)
-        return NTP_INVALID;
-    if (in->opcode > 0x1f)
-        return NTP_INVALID;
-    NTP_TRY(ntp_wr_u8(w, (uint8_t)(((uint8_t)in->response << 7) |
-                                   ((uint8_t)in->error << 6) |
-                                   ((uint8_t)in->more << 5) | in->opcode)));
-    NTP_TRY(ntp_wr_u16(w, in->sequence));
-    NTP_TRY(ntp_wr_u16(w, in->status));
-    NTP_TRY(ntp_wr_u16(w, in->association_id));
-    NTP_TRY(ntp_wr_u16(w, in->offset));
+    struct ntp_mark mark;
     if (in->data.len > 0xffff)
         return NTP_INVALID;
-    NTP_TRY(ntp_wr_u16(w, (uint16_t)(in->data.len)));
+    NTP_TRY(ntp_control_data_begin(w, in, &mark));
     NTP_TRY(ntp_wr_raw(w, in->data.ptr, in->data.len));
-    NTP_TRY(ntp_wr_zero(w, ntp_pad_len(in->data.len, 4)));
-    return ntp_wr_raw(w, in->authenticator.ptr, in->authenticator.len);
+    NTP_TRY(ntp_control_data_end(w, in, &mark));
+    NTP_TRY(ntp_control_authenticator_begin(w, in, &mark));
+    NTP_TRY(ntp_wr_raw(w, in->authenticator.ptr, in->authenticator.len));
+    NTP_TRY(ntp_control_authenticator_end(w, in, &mark));
+    return NTP_OK;
 }
 
 static size_t ntp_control_size(const struct ntp_control *in) {
@@ -188,15 +159,11 @@ static size_t ntp_packet_body_size(const struct ntp_packet *in) {
 
 static ntp_status ntp_packet_write(struct ntp_wr *w,
                                    const struct ntp_packet *in) {
-    if (in->leap > 0x3)
-        return NTP_INVALID;
-    if (in->version > 0x7)
-        return NTP_INVALID;
-    if (in->mode > 0x7)
-        return NTP_INVALID;
-    NTP_TRY(ntp_wr_u8(w, (uint8_t)(((uint8_t)in->leap << 6) |
-                                   ((uint8_t)in->version << 3) | in->mode)));
-    return ntp_packet_body_write(w, in);
+    struct ntp_mark mark;
+    NTP_TRY(ntp_packet_body_begin(w, in, &mark));
+    NTP_TRY(ntp_packet_body_write(w, in));
+    NTP_TRY(ntp_packet_body_end(w, in, &mark));
+    return NTP_OK;
 }
 
 static size_t ntp_packet_size(const struct ntp_packet *in) {

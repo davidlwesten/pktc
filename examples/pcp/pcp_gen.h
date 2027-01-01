@@ -190,7 +190,8 @@ constexpr size_t PCP_RESPONSE_MAX_SIZE = 1100;
 pcp_status pcp_request_decode(struct pcp_request *out, const uint8_t *buf,
                               size_t len);
 
-/* Encode into buf[0..cap). On PCP_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On PCP_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 pcp_status pcp_request_encode(const struct pcp_request *in, uint8_t *buf,
                               size_t cap, size_t *written);
 
@@ -202,7 +203,8 @@ size_t pcp_request_encoded_size(const struct pcp_request *in);
 pcp_status pcp_response_decode(struct pcp_response *out, const uint8_t *buf,
                                size_t len);
 
-/* Encode into buf[0..cap). On PCP_OK, *written is the encoded length. */
+/* Encode into buf[0..cap). On PCP_OK, *written is the encoded length.
+ * Views in *in must not overlap buf. */
 pcp_status pcp_response_encode(const struct pcp_response *in, uint8_t *buf,
                                size_t cap, size_t *written);
 

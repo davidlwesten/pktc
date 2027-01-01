@@ -21,8 +21,14 @@ static void tftp_option_view(const uint8_t *base,
 
 static tftp_status tftp_option_write(struct tftp_wr *w,
                                      const struct tftp_option *in) {
-    TFTP_TRY(tftp_wr_cstr(w, &in->name));
-    return tftp_wr_cstr(w, &in->value);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_option_name_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->name.ptr, in->name.len));
+    TFTP_TRY(tftp_option_name_end(w, in, &mark));
+    TFTP_TRY(tftp_option_value_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->value.ptr, in->value.len));
+    TFTP_TRY(tftp_option_value_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_option_size(const struct tftp_option *in) {
@@ -94,9 +100,17 @@ static void tftp_request_view(const uint8_t *base,
 
 static tftp_status tftp_request_write(struct tftp_wr *w,
                                       const struct tftp_request *in) {
-    TFTP_TRY(tftp_wr_cstr(w, &in->filename));
-    TFTP_TRY(tftp_wr_cstr(w, &in->mode));
-    return tftp_option_list_write(w, &in->options);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_request_filename_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->filename.ptr, in->filename.len));
+    TFTP_TRY(tftp_request_filename_end(w, in, &mark));
+    TFTP_TRY(tftp_request_mode_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->mode.ptr, in->mode.len));
+    TFTP_TRY(tftp_request_mode_end(w, in, &mark));
+    TFTP_TRY(tftp_request_options_begin(w, in, &mark));
+    TFTP_TRY(tftp_option_list_write(w, &in->options));
+    TFTP_TRY(tftp_request_options_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_request_size(const struct tftp_request *in) {
@@ -117,8 +131,11 @@ static void tftp_data_view(const uint8_t *base,
 
 static tftp_status tftp_data_write(struct tftp_wr *w,
                                    const struct tftp_data *in) {
-    TFTP_TRY(tftp_wr_u16(w, in->block));
-    return tftp_wr_raw(w, in->data.ptr, in->data.len);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_data_data_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->data.ptr, in->data.len));
+    TFTP_TRY(tftp_data_data_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_data_size(const struct tftp_data *in) {
@@ -126,11 +143,6 @@ static size_t tftp_data_size(const struct tftp_data *in) {
 }
 
 /* ---- struct Ack --------------------------------------------------------- */
-
-static tftp_status tftp_ack_write(struct tftp_wr *w,
-                                  const struct tftp_ack *in) {
-    return tftp_wr_u16(w, in->block);
-}
 
 static size_t tftp_ack_size(const struct tftp_ack *in) {
     (void)in;
@@ -149,8 +161,11 @@ static void tftp_error_view(const uint8_t *base,
 
 static tftp_status tftp_error_write(struct tftp_wr *w,
                                     const struct tftp_error *in) {
-    TFTP_TRY(tftp_wr_u16(w, in->code));
-    return tftp_wr_cstr(w, &in->message);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_error_message_begin(w, in, &mark));
+    TFTP_TRY(tftp_wr_raw(w, in->message.ptr, in->message.len));
+    TFTP_TRY(tftp_error_message_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_error_size(const struct tftp_error *in) {
@@ -170,7 +185,11 @@ static void tftp_oack_view(const uint8_t *base,
 
 static tftp_status tftp_oack_write(struct tftp_wr *w,
                                    const struct tftp_oack *in) {
-    return tftp_option_list_write(w, &in->options);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_oack_options_begin(w, in, &mark));
+    TFTP_TRY(tftp_option_list_write(w, &in->options));
+    TFTP_TRY(tftp_oack_options_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_oack_size(const struct tftp_oack *in) {
@@ -244,8 +263,11 @@ static size_t tftp_packet_body_size(const struct tftp_packet *in) {
 
 static tftp_status tftp_packet_write(struct tftp_wr *w,
                                      const struct tftp_packet *in) {
-    TFTP_TRY(tftp_wr_u16(w, in->opcode));
-    return tftp_packet_body_write(w, in);
+    struct tftp_mark mark;
+    TFTP_TRY(tftp_packet_body_begin(w, in, &mark));
+    TFTP_TRY(tftp_packet_body_write(w, in));
+    TFTP_TRY(tftp_packet_body_end(w, in, &mark));
+    return TFTP_OK;
 }
 
 static size_t tftp_packet_size(const struct tftp_packet *in) {
