@@ -1,12 +1,13 @@
 /* Generated from tftp.pkt -- do not edit.
  *
- * The decode layer under tftp_gen.c: views are offsets into the buffer
- * rather than pointers. It is not a stable API and may change in any pktc
- * release. A BPF program can include it directly: built for BPF, every
- * read is masked to TFTP_CAP, a power of two the program may define first
- * (default 2048). The buffer must hold TFTP_CAP bytes, and longer
- * messages are rejected, as are lists of more than TFTP_LIST_MAX elements
- * (default 32), which keeps each loop within what the verifier explores.
+ * The layer under tftp_gen.c: decoding, with views as offsets into the
+ * buffer rather than pointers, and the write cursor. It is not a stable API
+ * and may change in any pktc release. A BPF program can include it directly:
+ * built for BPF, every read and write is masked to TFTP_CAP, a power of
+ * two the program may define first (default 2048). The buffer must hold
+ * TFTP_CAP bytes, and longer messages are rejected, as are lists of more
+ * than TFTP_LIST_MAX elements (default 32), which keeps each loop within
+ * what the verifier explores.
  */
 #ifndef TFTP_CORE_H
 #define TFTP_CORE_H
@@ -28,6 +29,8 @@ static_assert((TFTP_CAP & (TFTP_CAP - 1)) == 0,
     for (size_t tftp_n_ = (n) < TFTP_LIST_MAX ? (n) : TFTP_LIST_MAX; \
          tftp_n_ != 0; tftp_n_--)
 #else
+#include <string.h>
+
 #define TFTP_INLINE static inline
 #define TFTP_AT(off) (off)
 #define TFTP_REPEAT(n) \
@@ -39,6 +42,13 @@ static_assert((TFTP_CAP & (TFTP_CAP - 1)) == 0,
 /* Read cursor over buf[off, end). Every read checks bounds first. */
 struct tftp_rd {
     const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* Write cursor over buf[off, end). Every write checks bounds first. */
+struct tftp_wr {
+    uint8_t *buf;
     size_t off;
     size_t end;
 };
@@ -85,10 +95,84 @@ TFTP_INLINE bool tftp_rd_rest(struct tftp_rd *r, struct tftp_span *v) {
     return true;
 }
 
+TFTP_INLINE size_t tftp_wr_left(const struct tftp_wr *w) {
+    return w->end - w->off;
+}
+
+/* Where the byte i past the cursor goes; callers check bounds first. Writers
+ * take the buffer and offset into locals first: a byte store could alias the
+ * cursor, which would make the compiler reload it after every byte. */
+TFTP_INLINE uint8_t *tftp_wr_at(uint8_t *buf, size_t off, size_t i) {
+    return &buf[TFTP_AT(off + i)];
+}
+
+TFTP_INLINE tftp_status tftp_wr_u8(struct tftp_wr *w, uint8_t v) {
+    if (tftp_wr_left(w) < 1)
+        return TFTP_NOSPACE;
+    *tftp_wr_at(w->buf, w->off, 0) = v;
+    w->off += 1;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_wr_u16(struct tftp_wr *w, uint16_t v) {
+    if (tftp_wr_left(w) < 2)
+        return TFTP_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *tftp_wr_at(buf, off, 0) = (uint8_t)(v >> 8);
+    *tftp_wr_at(buf, off, 1) = (uint8_t)v;
+    w->off = off + 2;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_wr_raw(struct tftp_wr *w, const void *src,
+                                  size_t n) {
+    if (tftp_wr_left(w) < n)
+        return TFTP_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *tftp_wr_at(buf, off, i) = ((const uint8_t *)src)[i];
+#else
+    if (n != 0)
+        memcpy(w->buf + w->off, src, n);
+#endif
+    w->off += n;
+    return TFTP_OK;
+}
+
+TFTP_INLINE tftp_status tftp_wr_cstr(struct tftp_wr *w,
+                                   const struct tftp_cstr *v) {
+#ifdef __bpf__
+    for (size_t i = 0; i < v->len; i++)
+        if (v->ptr[i] == 0)
+            return TFTP_INVALID;
+#else
+    if (v->len != 0 && memchr(v->ptr, 0, v->len) != NULL)
+        return TFTP_INVALID;
+#endif
+    if (tftp_wr_left(w) < v->len + 1)
+        return TFTP_NOSPACE;
+    tftp_wr_raw(w, v->ptr, v->len);
+    return tftp_wr_u8(w, 0);
+}
+
+TFTP_INLINE size_t tftp_cstr_size(const struct tftp_cstr *v) {
+    return v->len + 1;
+}
+
 #define TFTP_CHECK(cond) \
     do { \
         if (!(cond)) \
             return false; \
+    } while (0)
+
+#define TFTP_TRY(expr) \
+    do { \
+        tftp_status st_ = (expr); \
+        if (st_ != TFTP_OK) \
+            return st_; \
     } while (0)
 
 /* ---- struct Option ------------------------------------------------------ */

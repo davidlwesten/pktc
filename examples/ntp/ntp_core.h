@@ -1,12 +1,13 @@
 /* Generated from ntp.pkt -- do not edit.
  *
- * The decode layer under ntp_gen.c: views are offsets into the buffer
- * rather than pointers. It is not a stable API and may change in any pktc
- * release. A BPF program can include it directly: built for BPF, every
- * read is masked to NTP_CAP, a power of two the program may define first
- * (default 2048). The buffer must hold NTP_CAP bytes, and longer
- * messages are rejected, as are lists of more than NTP_LIST_MAX elements
- * (default 32), which keeps each loop within what the verifier explores.
+ * The layer under ntp_gen.c: decoding, with views as offsets into the
+ * buffer rather than pointers, and the write cursor. It is not a stable API
+ * and may change in any pktc release. A BPF program can include it directly:
+ * built for BPF, every read and write is masked to NTP_CAP, a power of
+ * two the program may define first (default 2048). The buffer must hold
+ * NTP_CAP bytes, and longer messages are rejected, as are lists of more
+ * than NTP_LIST_MAX elements (default 32), which keeps each loop within
+ * what the verifier explores.
  */
 #ifndef NTP_CORE_H
 #define NTP_CORE_H
@@ -28,6 +29,8 @@ static_assert((NTP_CAP & (NTP_CAP - 1)) == 0,
     for (size_t ntp_n_ = (n) < NTP_LIST_MAX ? (n) : NTP_LIST_MAX; \
          ntp_n_ != 0; ntp_n_--)
 #else
+#include <string.h>
+
 #define NTP_INLINE static inline
 #define NTP_AT(off) (off)
 #define NTP_REPEAT(n) \
@@ -39,6 +42,13 @@ static_assert((NTP_CAP & (NTP_CAP - 1)) == 0,
 /* Read cursor over buf[off, end). Every read checks bounds first. */
 struct ntp_rd {
     const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* Write cursor over buf[off, end). Every write checks bounds first. */
+struct ntp_wr {
+    uint8_t *buf;
     size_t off;
     size_t end;
 };
@@ -116,6 +126,82 @@ NTP_INLINE bool ntp_rd_bytes(struct ntp_rd *r, struct ntp_span *v,
     return true;
 }
 
+NTP_INLINE size_t ntp_wr_left(const struct ntp_wr *w) {
+    return w->end - w->off;
+}
+
+/* Where the byte i past the cursor goes; callers check bounds first. Writers
+ * take the buffer and offset into locals first: a byte store could alias the
+ * cursor, which would make the compiler reload it after every byte. */
+NTP_INLINE uint8_t *ntp_wr_at(uint8_t *buf, size_t off, size_t i) {
+    return &buf[NTP_AT(off + i)];
+}
+
+NTP_INLINE ntp_status ntp_wr_u8(struct ntp_wr *w, uint8_t v) {
+    if (ntp_wr_left(w) < 1)
+        return NTP_NOSPACE;
+    *ntp_wr_at(w->buf, w->off, 0) = v;
+    w->off += 1;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_wr_u16(struct ntp_wr *w, uint16_t v) {
+    if (ntp_wr_left(w) < 2)
+        return NTP_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *ntp_wr_at(buf, off, 0) = (uint8_t)(v >> 8);
+    *ntp_wr_at(buf, off, 1) = (uint8_t)v;
+    w->off = off + 2;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_wr_u32(struct ntp_wr *w, uint32_t v) {
+    if (ntp_wr_left(w) < 4)
+        return NTP_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *ntp_wr_at(buf, off, 0) = (uint8_t)(v >> 24);
+    *ntp_wr_at(buf, off, 1) = (uint8_t)(v >> 16);
+    *ntp_wr_at(buf, off, 2) = (uint8_t)(v >> 8);
+    *ntp_wr_at(buf, off, 3) = (uint8_t)v;
+    w->off = off + 4;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_wr_raw(struct ntp_wr *w, const void *src,
+                                  size_t n) {
+    if (ntp_wr_left(w) < n)
+        return NTP_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *ntp_wr_at(buf, off, i) = ((const uint8_t *)src)[i];
+#else
+    if (n != 0)
+        memcpy(w->buf + w->off, src, n);
+#endif
+    w->off += n;
+    return NTP_OK;
+}
+
+NTP_INLINE ntp_status ntp_wr_zero(struct ntp_wr *w, size_t n) {
+    if (ntp_wr_left(w) < n)
+        return NTP_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *ntp_wr_at(buf, off, i) = 0;
+#else
+    if (n != 0)
+        memset(w->buf + w->off, 0, n);
+#endif
+    w->off += n;
+    return NTP_OK;
+}
+
 /* The low `bits` bits of v as a two's complement integer. */
 NTP_INLINE int32_t ntp_sext(uint32_t v, unsigned bits) {
     uint32_t sign = (uint32_t)1 << (bits - 1);
@@ -132,6 +218,13 @@ NTP_INLINE size_t ntp_pad_len(size_t n, size_t align) {
     do { \
         if (!(cond)) \
             return false; \
+    } while (0)
+
+#define NTP_TRY(expr) \
+    do { \
+        ntp_status st_ = (expr); \
+        if (st_ != NTP_OK) \
+            return st_; \
     } while (0)
 
 /* ---- struct Short ------------------------------------------------------- */

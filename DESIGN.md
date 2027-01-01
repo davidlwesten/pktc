@@ -241,7 +241,8 @@ started as a hand-written target for the emitter.
   the generated code calls are emitted (found by scanning it), and only
   structs reachable from a message, so `-Wunused-function` stays quiet.
   The only library dependency is `<string.h>` (`memchr`, `memcpy`,
-  `memset`), which C23 freestanding provides, and only encode uses it.
+  `memset`), which C23 freestanding provides, and only the write
+  primitives use it. A BPF build does without: there they are loops.
 - **Decode reads offsets, then makes pointers.** Decode lives in
   `<proto>_core.h`, all `static inline`: the read cursor (a buffer, an
   offset and an end, checked as `end - off < n`), the read primitives,
@@ -253,7 +254,11 @@ started as a hand-written target for the emitter.
   element's minimum size, so every loop has a bound. `_gen.c` includes
   the core header and adds the friendly layer: `<struct>_view` turns
   offsets into pointers for the public `_decode` and the iterators, and
-  all of encode. Inlined, the layering costs nothing measurable. The core
+  all of encode. The core header also holds the write cursor, an index
+  cursor like the read cursor, and the write primitives, which the
+  encoder in `_gen.c` uses. The primitives copy the buffer and offset
+  into locals before writing: a byte store could alias the cursor, and
+  clang then reloaded it after every byte, encoding 40% slower. Inlined, the layering costs nothing measurable. The core
   header is an implementation detail of `_gen.c`, outside the stable API
   that 1.0 will promise, even though BPF programs may include it (see
   the roadmap).
@@ -573,8 +578,10 @@ therefore written from the outside in, through the caller's cursor:
 - *The cursor* moves into `_core.h` as an index cursor,
   `struct <p>_wr { uint8_t *buf; size_t off; size_t end; }`, masked with
   `<P>_AT` under `__bpf__` like the read cursor, with loops in place of
-  `memcpy`, `memset` and `memchr`. Under `__bpf__` the buffer must hold
-  `<P>_CAP` bytes.
+  `memcpy`, `memset` and `memchr`. Native builds keep the library calls:
+  gcc does not turn the copy loop into `memcpy`, because the source may
+  overlap the buffer, and encoded 25% slower with it. Under `__bpf__`
+  the buffer must hold `<P>_CAP` bytes.
 - *The public encoder* is built on top: `<msg>_encode` calls begin,
   writes each open field from its pointer view, and calls end, so its
   API and output do not change. `_encoded_size` stays as it is.
@@ -610,8 +617,9 @@ those four bytes. The XOR with the cookie and the CRC are STUN's rules,
 not layout, and stay with the caller.
 
 Steps:
-1. The index write cursor in `_core.h`, with loops instead of libc, and
-   the public encoder on it; benchmarks as fast as before.
+1. Done: the index write cursor in `_core.h`, with the public encoder
+   on it. Encoding STUN's RFC 5769 request takes as long as before with
+   gcc and a fifth less with clang.
 2. `_write` for structs with no open field, and `_begin`/`_end` for
    open fields, in `_core.h`; the public encoder rebuilt on them.
    Tests: encoding through the cursor API gives the same bytes as the

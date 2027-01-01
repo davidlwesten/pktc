@@ -1,87 +1,12 @@
 /* Generated from stun.pkt -- do not edit. */
 #include "stun_core.h"
 
-#include <string.h>
-
 /* ---- wire primitives ---------------------------------------------------- */
-
-/* Write cursor over [p, end). */
-struct stun_wr {
-    uint8_t *p;
-    uint8_t *end;
-};
 
 /* base + off, without adding to a null base. */
 static const uint8_t *stun_ptr(const uint8_t *base, size_t off) {
     return off != 0 ? base + off : base;
 }
-
-static size_t stun_wr_left(const struct stun_wr *w) {
-    return (size_t)(w->end - w->p);
-}
-
-static stun_status stun_wr_u8(struct stun_wr *w, uint8_t v) {
-    if (stun_wr_left(w) < 1)
-        return STUN_NOSPACE;
-    w->p[0] = v;
-    w->p += 1;
-    return STUN_OK;
-}
-
-static stun_status stun_wr_u16(struct stun_wr *w, uint16_t v) {
-    if (stun_wr_left(w) < 2)
-        return STUN_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 8);
-    w->p[1] = (uint8_t)v;
-    w->p += 2;
-    return STUN_OK;
-}
-
-static stun_status stun_wr_u24(struct stun_wr *w, uint32_t v) {
-    if (stun_wr_left(w) < 3)
-        return STUN_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 16);
-    w->p[1] = (uint8_t)(v >> 8);
-    w->p[2] = (uint8_t)v;
-    w->p += 3;
-    return STUN_OK;
-}
-
-static stun_status stun_wr_u32(struct stun_wr *w, uint32_t v) {
-    if (stun_wr_left(w) < 4)
-        return STUN_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 24);
-    w->p[1] = (uint8_t)(v >> 16);
-    w->p[2] = (uint8_t)(v >> 8);
-    w->p[3] = (uint8_t)v;
-    w->p += 4;
-    return STUN_OK;
-}
-
-static stun_status stun_wr_raw(struct stun_wr *w, const void *src, size_t n) {
-    if (stun_wr_left(w) < n)
-        return STUN_NOSPACE;
-    if (n != 0)
-        memcpy(w->p, src, n);
-    w->p += n;
-    return STUN_OK;
-}
-
-static stun_status stun_wr_zero(struct stun_wr *w, size_t n) {
-    if (stun_wr_left(w) < n)
-        return STUN_NOSPACE;
-    if (n != 0)
-        memset(w->p, 0, n);
-    w->p += n;
-    return STUN_OK;
-}
-
-#define STUN_TRY(expr) \
-    do { \
-        stun_status st_ = (expr); \
-        if (st_ != STUN_OK) \
-            return st_; \
-    } while (0)
 
 /* ---- struct Attribute --------------------------------------------------- */
 
@@ -198,9 +123,9 @@ stun_status stun_message_decode(struct stun_message *out, const uint8_t *buf,
 
 stun_status stun_message_encode(const struct stun_message *in, uint8_t *buf,
                                 size_t cap, size_t *written) {
-    struct stun_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct stun_wr w = { buf, 0, cap };
     STUN_TRY(stun_message_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return STUN_OK;
 }
 
@@ -276,9 +201,9 @@ stun_status stun_address_decode(struct stun_address *out, const uint8_t *buf,
 
 stun_status stun_address_encode(const struct stun_address *in, uint8_t *buf,
                                 size_t cap, size_t *written) {
-    struct stun_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct stun_wr w = { buf, 0, cap };
     STUN_TRY(stun_address_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return STUN_OK;
 }
 
@@ -321,9 +246,9 @@ stun_status stun_error_code_decode(struct stun_error_code *out,
 
 stun_status stun_error_code_encode(const struct stun_error_code *in,
                                    uint8_t *buf, size_t cap, size_t *written) {
-    struct stun_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct stun_wr w = { buf, 0, cap };
     STUN_TRY(stun_error_code_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return STUN_OK;
 }
 
@@ -351,9 +276,9 @@ stun_status stun_fingerprint_decode(struct stun_fingerprint *out,
 stun_status stun_fingerprint_encode(const struct stun_fingerprint *in,
                                     uint8_t *buf, size_t cap,
                                     size_t *written) {
-    struct stun_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct stun_wr w = { buf, 0, cap };
     STUN_TRY(stun_fingerprint_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return STUN_OK;
 }
 

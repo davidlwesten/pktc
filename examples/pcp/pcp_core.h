@@ -1,12 +1,13 @@
 /* Generated from pcp.pkt -- do not edit.
  *
- * The decode layer under pcp_gen.c: views are offsets into the buffer
- * rather than pointers. It is not a stable API and may change in any pktc
- * release. A BPF program can include it directly: built for BPF, every
- * read is masked to PCP_CAP, a power of two the program may define first
- * (default 2048). The buffer must hold PCP_CAP bytes, and longer
- * messages are rejected, as are lists of more than PCP_LIST_MAX elements
- * (default 32), which keeps each loop within what the verifier explores.
+ * The layer under pcp_gen.c: decoding, with views as offsets into the
+ * buffer rather than pointers, and the write cursor. It is not a stable API
+ * and may change in any pktc release. A BPF program can include it directly:
+ * built for BPF, every read and write is masked to PCP_CAP, a power of
+ * two the program may define first (default 2048). The buffer must hold
+ * PCP_CAP bytes, and longer messages are rejected, as are lists of more
+ * than PCP_LIST_MAX elements (default 32), which keeps each loop within
+ * what the verifier explores.
  */
 #ifndef PCP_CORE_H
 #define PCP_CORE_H
@@ -28,6 +29,8 @@ static_assert((PCP_CAP & (PCP_CAP - 1)) == 0,
     for (size_t pcp_n_ = (n) < PCP_LIST_MAX ? (n) : PCP_LIST_MAX; \
          pcp_n_ != 0; pcp_n_--)
 #else
+#include <string.h>
+
 #define PCP_INLINE static inline
 #define PCP_AT(off) (off)
 #define PCP_REPEAT(n) \
@@ -39,6 +42,13 @@ static_assert((PCP_CAP & (PCP_CAP - 1)) == 0,
 /* Read cursor over buf[off, end). Every read checks bounds first. */
 struct pcp_rd {
     const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* Write cursor over buf[off, end). Every write checks bounds first. */
+struct pcp_wr {
+    uint8_t *buf;
     size_t off;
     size_t end;
 };
@@ -116,6 +126,82 @@ PCP_INLINE bool pcp_rd_bytes(struct pcp_rd *r, struct pcp_span *v,
     return true;
 }
 
+PCP_INLINE size_t pcp_wr_left(const struct pcp_wr *w) {
+    return w->end - w->off;
+}
+
+/* Where the byte i past the cursor goes; callers check bounds first. Writers
+ * take the buffer and offset into locals first: a byte store could alias the
+ * cursor, which would make the compiler reload it after every byte. */
+PCP_INLINE uint8_t *pcp_wr_at(uint8_t *buf, size_t off, size_t i) {
+    return &buf[PCP_AT(off + i)];
+}
+
+PCP_INLINE pcp_status pcp_wr_u8(struct pcp_wr *w, uint8_t v) {
+    if (pcp_wr_left(w) < 1)
+        return PCP_NOSPACE;
+    *pcp_wr_at(w->buf, w->off, 0) = v;
+    w->off += 1;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_wr_u16(struct pcp_wr *w, uint16_t v) {
+    if (pcp_wr_left(w) < 2)
+        return PCP_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *pcp_wr_at(buf, off, 0) = (uint8_t)(v >> 8);
+    *pcp_wr_at(buf, off, 1) = (uint8_t)v;
+    w->off = off + 2;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_wr_u32(struct pcp_wr *w, uint32_t v) {
+    if (pcp_wr_left(w) < 4)
+        return PCP_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *pcp_wr_at(buf, off, 0) = (uint8_t)(v >> 24);
+    *pcp_wr_at(buf, off, 1) = (uint8_t)(v >> 16);
+    *pcp_wr_at(buf, off, 2) = (uint8_t)(v >> 8);
+    *pcp_wr_at(buf, off, 3) = (uint8_t)v;
+    w->off = off + 4;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_wr_raw(struct pcp_wr *w, const void *src,
+                                  size_t n) {
+    if (pcp_wr_left(w) < n)
+        return PCP_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *pcp_wr_at(buf, off, i) = ((const uint8_t *)src)[i];
+#else
+    if (n != 0)
+        memcpy(w->buf + w->off, src, n);
+#endif
+    w->off += n;
+    return PCP_OK;
+}
+
+PCP_INLINE pcp_status pcp_wr_zero(struct pcp_wr *w, size_t n) {
+    if (pcp_wr_left(w) < n)
+        return PCP_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *pcp_wr_at(buf, off, i) = 0;
+#else
+    if (n != 0)
+        memset(w->buf + w->off, 0, n);
+#endif
+    w->off += n;
+    return PCP_OK;
+}
+
 /* Zero bytes that pad n bytes to a multiple of align. */
 PCP_INLINE size_t pcp_pad_len(size_t n, size_t align) {
     return (align - n % align) % align;
@@ -125,6 +211,13 @@ PCP_INLINE size_t pcp_pad_len(size_t n, size_t align) {
     do { \
         if (!(cond)) \
             return false; \
+    } while (0)
+
+#define PCP_TRY(expr) \
+    do { \
+        pcp_status st_ = (expr); \
+        if (st_ != PCP_OK) \
+            return st_; \
     } while (0)
 
 /* ---- struct Option ------------------------------------------------------ */

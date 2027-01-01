@@ -1,12 +1,13 @@
 /* Generated from stun.pkt -- do not edit.
  *
- * The decode layer under stun_gen.c: views are offsets into the buffer
- * rather than pointers. It is not a stable API and may change in any pktc
- * release. A BPF program can include it directly: built for BPF, every
- * read is masked to STUN_CAP, a power of two the program may define first
- * (default 2048). The buffer must hold STUN_CAP bytes, and longer
- * messages are rejected, as are lists of more than STUN_LIST_MAX elements
- * (default 32), which keeps each loop within what the verifier explores.
+ * The layer under stun_gen.c: decoding, with views as offsets into the
+ * buffer rather than pointers, and the write cursor. It is not a stable API
+ * and may change in any pktc release. A BPF program can include it directly:
+ * built for BPF, every read and write is masked to STUN_CAP, a power of
+ * two the program may define first (default 2048). The buffer must hold
+ * STUN_CAP bytes, and longer messages are rejected, as are lists of more
+ * than STUN_LIST_MAX elements (default 32), which keeps each loop within
+ * what the verifier explores.
  */
 #ifndef STUN_CORE_H
 #define STUN_CORE_H
@@ -28,6 +29,8 @@ static_assert((STUN_CAP & (STUN_CAP - 1)) == 0,
     for (size_t stun_n_ = (n) < STUN_LIST_MAX ? (n) : STUN_LIST_MAX; \
          stun_n_ != 0; stun_n_--)
 #else
+#include <string.h>
+
 #define STUN_INLINE static inline
 #define STUN_AT(off) (off)
 #define STUN_REPEAT(n) \
@@ -39,6 +42,13 @@ static_assert((STUN_CAP & (STUN_CAP - 1)) == 0,
 /* Read cursor over buf[off, end). Every read checks bounds first. */
 struct stun_rd {
     const uint8_t *buf;
+    size_t off;
+    size_t end;
+};
+
+/* Write cursor over buf[off, end). Every write checks bounds first. */
+struct stun_wr {
+    uint8_t *buf;
     size_t off;
     size_t end;
 };
@@ -137,6 +147,94 @@ STUN_INLINE bool stun_rd_bytes(struct stun_rd *r, struct stun_span *v,
     return true;
 }
 
+STUN_INLINE size_t stun_wr_left(const struct stun_wr *w) {
+    return w->end - w->off;
+}
+
+/* Where the byte i past the cursor goes; callers check bounds first. Writers
+ * take the buffer and offset into locals first: a byte store could alias the
+ * cursor, which would make the compiler reload it after every byte. */
+STUN_INLINE uint8_t *stun_wr_at(uint8_t *buf, size_t off, size_t i) {
+    return &buf[STUN_AT(off + i)];
+}
+
+STUN_INLINE stun_status stun_wr_u8(struct stun_wr *w, uint8_t v) {
+    if (stun_wr_left(w) < 1)
+        return STUN_NOSPACE;
+    *stun_wr_at(w->buf, w->off, 0) = v;
+    w->off += 1;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_wr_u16(struct stun_wr *w, uint16_t v) {
+    if (stun_wr_left(w) < 2)
+        return STUN_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *stun_wr_at(buf, off, 0) = (uint8_t)(v >> 8);
+    *stun_wr_at(buf, off, 1) = (uint8_t)v;
+    w->off = off + 2;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_wr_u24(struct stun_wr *w, uint32_t v) {
+    if (stun_wr_left(w) < 3)
+        return STUN_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *stun_wr_at(buf, off, 0) = (uint8_t)(v >> 16);
+    *stun_wr_at(buf, off, 1) = (uint8_t)(v >> 8);
+    *stun_wr_at(buf, off, 2) = (uint8_t)v;
+    w->off = off + 3;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_wr_u32(struct stun_wr *w, uint32_t v) {
+    if (stun_wr_left(w) < 4)
+        return STUN_NOSPACE;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *stun_wr_at(buf, off, 0) = (uint8_t)(v >> 24);
+    *stun_wr_at(buf, off, 1) = (uint8_t)(v >> 16);
+    *stun_wr_at(buf, off, 2) = (uint8_t)(v >> 8);
+    *stun_wr_at(buf, off, 3) = (uint8_t)v;
+    w->off = off + 4;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_wr_raw(struct stun_wr *w, const void *src,
+                                  size_t n) {
+    if (stun_wr_left(w) < n)
+        return STUN_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *stun_wr_at(buf, off, i) = ((const uint8_t *)src)[i];
+#else
+    if (n != 0)
+        memcpy(w->buf + w->off, src, n);
+#endif
+    w->off += n;
+    return STUN_OK;
+}
+
+STUN_INLINE stun_status stun_wr_zero(struct stun_wr *w, size_t n) {
+    if (stun_wr_left(w) < n)
+        return STUN_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *stun_wr_at(buf, off, i) = 0;
+#else
+    if (n != 0)
+        memset(w->buf + w->off, 0, n);
+#endif
+    w->off += n;
+    return STUN_OK;
+}
+
 /* Zero bytes that pad n bytes to a multiple of align. */
 STUN_INLINE size_t stun_pad_len(size_t n, size_t align) {
     return (align - n % align) % align;
@@ -146,6 +244,13 @@ STUN_INLINE size_t stun_pad_len(size_t n, size_t align) {
     do { \
         if (!(cond)) \
             return false; \
+    } while (0)
+
+#define STUN_TRY(expr) \
+    do { \
+        stun_status st_ = (expr); \
+        if (st_ != STUN_OK) \
+            return st_; \
     } while (0)
 
 /* ---- struct Attribute --------------------------------------------------- */

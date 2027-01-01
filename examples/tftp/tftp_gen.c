@@ -1,64 +1,12 @@
 /* Generated from tftp.pkt -- do not edit. */
 #include "tftp_core.h"
 
-#include <string.h>
-
 /* ---- wire primitives ---------------------------------------------------- */
-
-/* Write cursor over [p, end). */
-struct tftp_wr {
-    uint8_t *p;
-    uint8_t *end;
-};
 
 /* base + off, without adding to a null base. */
 static const uint8_t *tftp_ptr(const uint8_t *base, size_t off) {
     return off != 0 ? base + off : base;
 }
-
-static size_t tftp_wr_left(const struct tftp_wr *w) {
-    return (size_t)(w->end - w->p);
-}
-
-static tftp_status tftp_wr_u16(struct tftp_wr *w, uint16_t v) {
-    if (tftp_wr_left(w) < 2)
-        return TFTP_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 8);
-    w->p[1] = (uint8_t)v;
-    w->p += 2;
-    return TFTP_OK;
-}
-
-static tftp_status tftp_wr_raw(struct tftp_wr *w, const void *src, size_t n) {
-    if (tftp_wr_left(w) < n)
-        return TFTP_NOSPACE;
-    if (n != 0)
-        memcpy(w->p, src, n);
-    w->p += n;
-    return TFTP_OK;
-}
-
-static tftp_status tftp_wr_cstr(struct tftp_wr *w, const struct tftp_cstr *v) {
-    if (v->len != 0 && memchr(v->ptr, 0, v->len) != NULL)
-        return TFTP_INVALID;
-    if (tftp_wr_left(w) < v->len + 1)
-        return TFTP_NOSPACE;
-    tftp_wr_raw(w, v->ptr, v->len);
-    w->p[0] = 0;
-    w->p += 1;
-    return TFTP_OK;
-}
-
-static size_t tftp_cstr_size(const struct tftp_cstr *v) {
-    return v->len + 1;
-}
-
-#define TFTP_TRY(expr) \
-    do { \
-        tftp_status st_ = (expr); \
-        if (st_ != TFTP_OK) \
-            return st_; \
-    } while (0)
 
 /* ---- struct Option ------------------------------------------------------ */
 
@@ -315,9 +263,9 @@ tftp_status tftp_packet_decode(struct tftp_packet *out, const uint8_t *buf,
 
 tftp_status tftp_packet_encode(const struct tftp_packet *in, uint8_t *buf,
                                size_t cap, size_t *written) {
-    struct tftp_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct tftp_wr w = { buf, 0, cap };
     TFTP_TRY(tftp_packet_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return TFTP_OK;
 }
 

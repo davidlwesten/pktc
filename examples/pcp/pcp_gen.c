@@ -1,77 +1,12 @@
 /* Generated from pcp.pkt -- do not edit. */
 #include "pcp_core.h"
 
-#include <string.h>
-
 /* ---- wire primitives ---------------------------------------------------- */
-
-/* Write cursor over [p, end). */
-struct pcp_wr {
-    uint8_t *p;
-    uint8_t *end;
-};
 
 /* base + off, without adding to a null base. */
 static const uint8_t *pcp_ptr(const uint8_t *base, size_t off) {
     return off != 0 ? base + off : base;
 }
-
-static size_t pcp_wr_left(const struct pcp_wr *w) {
-    return (size_t)(w->end - w->p);
-}
-
-static pcp_status pcp_wr_u8(struct pcp_wr *w, uint8_t v) {
-    if (pcp_wr_left(w) < 1)
-        return PCP_NOSPACE;
-    w->p[0] = v;
-    w->p += 1;
-    return PCP_OK;
-}
-
-static pcp_status pcp_wr_u16(struct pcp_wr *w, uint16_t v) {
-    if (pcp_wr_left(w) < 2)
-        return PCP_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 8);
-    w->p[1] = (uint8_t)v;
-    w->p += 2;
-    return PCP_OK;
-}
-
-static pcp_status pcp_wr_u32(struct pcp_wr *w, uint32_t v) {
-    if (pcp_wr_left(w) < 4)
-        return PCP_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 24);
-    w->p[1] = (uint8_t)(v >> 16);
-    w->p[2] = (uint8_t)(v >> 8);
-    w->p[3] = (uint8_t)v;
-    w->p += 4;
-    return PCP_OK;
-}
-
-static pcp_status pcp_wr_raw(struct pcp_wr *w, const void *src, size_t n) {
-    if (pcp_wr_left(w) < n)
-        return PCP_NOSPACE;
-    if (n != 0)
-        memcpy(w->p, src, n);
-    w->p += n;
-    return PCP_OK;
-}
-
-static pcp_status pcp_wr_zero(struct pcp_wr *w, size_t n) {
-    if (pcp_wr_left(w) < n)
-        return PCP_NOSPACE;
-    if (n != 0)
-        memset(w->p, 0, n);
-    w->p += n;
-    return PCP_OK;
-}
-
-#define PCP_TRY(expr) \
-    do { \
-        pcp_status st_ = (expr); \
-        if (st_ != PCP_OK) \
-            return st_; \
-    } while (0)
 
 /* ---- struct Option ------------------------------------------------------ */
 
@@ -316,9 +251,9 @@ pcp_status pcp_request_encode(const struct pcp_request *in, uint8_t *buf,
                               size_t cap, size_t *written) {
     if (pcp_request_size(in) > PCP_REQUEST_MAX_SIZE)
         return PCP_INVALID;
-    struct pcp_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct pcp_wr w = { buf, 0, cap };
     PCP_TRY(pcp_request_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return PCP_OK;
 }
 
@@ -411,9 +346,9 @@ pcp_status pcp_response_encode(const struct pcp_response *in, uint8_t *buf,
                                size_t cap, size_t *written) {
     if (pcp_response_size(in) > PCP_RESPONSE_MAX_SIZE)
         return PCP_INVALID;
-    struct pcp_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct pcp_wr w = { buf, 0, cap };
     PCP_TRY(pcp_response_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return PCP_OK;
 }
 

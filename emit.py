@@ -283,8 +283,10 @@ class Emitter:
 
     # ---- core header ---------------------------------------------------------
 
-    def core_header(self) -> tuple[str, set[str]]:
-        """The core header, and the primitives it defines."""
+    def core_header(self, friendly: str) -> tuple[str, set[str]]:
+        """The core header, and the primitives it defines: those its own
+        code calls, and those the friendly layer's code (friendly) calls,
+        but for turning offsets into pointers."""
         guard, src = f"{self.P}_CORE_H", self.proto.source
         body = []
         for st in self.proto.structs:
@@ -293,21 +295,22 @@ class Emitter:
             if st.is_list_elem:
                 body += [rule(f"{st.schema_name}[..]"), "", self.core_list(st)]
         body = "\n".join(body)
-        used = self.used(body, set())
+        used = self.used(body + friendly, set()) - {"ptr"}
         out = [f"/* Generated from {src} -- do not edit.",
                " *",
-               f" * The decode layer under {self.c_file}: views are offsets into the buffer",
-               " * rather than pointers. It is not a stable API and may change in any pktc",
-               " * release. A BPF program can include it directly: built for BPF, every",
-               f" * read is masked to {self.P}_CAP, a power of two the program may define first",
-               f" * (default 2048). The buffer must hold {self.P}_CAP bytes, and longer",
-               f" * messages are rejected, as are lists of more than {self.P}_LIST_MAX elements",
-               " * (default 32), which keeps each loop within what the verifier explores.",
+               f" * The layer under {self.c_file}: decoding, with views as offsets into the",
+               " * buffer rather than pointers, and the write cursor. It is not a stable API",
+               " * and may change in any pktc release. A BPF program can include it directly:",
+               f" * built for BPF, every read and write is masked to {self.P}_CAP, a power of",
+               " * two the program may define first (default 2048). The buffer must hold",
+               f" * {self.P}_CAP bytes, and longer messages are rejected, as are lists of more",
+               f" * than {self.P}_LIST_MAX elements (default 32), which keeps each loop within",
+               " * what the verifier explores.",
                " */",
                f"#ifndef {guard}", f"#define {guard}", "",
                f'#include "{self.h_file}"', "",
                self.t(H_CORE_MACROS),
-               rule("wire primitives"), "", self.t(C_RD_CURSOR)]
+               rule("wire primitives"), "", self.t(C_RD_CURSOR), self.t(C_WR_CURSOR)]
         if self.core:
             out.append(self.t(C_SPAN))
         out += [texts for k, texts in self.primitive_texts() if k in used]
@@ -364,19 +367,23 @@ class Emitter:
 
     # ---- source --------------------------------------------------------------
 
-    def source(self, core_used: set[str]) -> str:
+    def source_body(self) -> str:
         body = []
         for st in self.proto.structs:
             kind = "message" if st.is_message else "struct"
             body += [rule(f"{kind} {st.schema_name}"), "", self.c_struct(st)]
             if st.is_list_elem:
                 body += [rule(f"{st.schema_name}[..]"), "", self.c_list(st)]
-        body = "\n".join(body)
+        return "\n".join(body)
+
+    def source(self, body: str, core_used: set[str]) -> str:
         used = self.used(body, core_used)
         out = [f"/* Generated from {self.proto.source} -- do not edit. */",
-               f'#include "{self.core_file}"', "", "#include <string.h>", "",
-               rule("wire primitives"), "", self.t(C_WR_CURSOR),
-               *[text for k, text in self.primitive_texts() if k in used], body]
+               f'#include "{self.core_file}"', ""]
+        if used:
+            out += [rule("wire primitives"), "",
+                    *[text for k, text in self.primitive_texts() if k in used]]
+        out.append(body)
         return "\n".join(out).rstrip("\n") + "\n"
 
     def primitive_texts(self) -> list[tuple[str, str]]:
@@ -984,8 +991,9 @@ class FuzzEmitter(Emitter):
 def emit(proto: Proto, name: str | None = None) -> tuple[str, str, str]:
     """(header, core header, source)."""
     e = Emitter(proto, name)
-    core, used = e.core_header()
-    return e.header(), core, e.source(used)
+    body = e.source_body()
+    core, used = e.core_header(body)
+    return e.header(), core, e.source(body, used)
 
 
 def emit_fuzz(proto: Proto, name: str | None = None) -> str:
@@ -1152,6 +1160,8 @@ static_assert((${P}_CAP & (${P}_CAP - 1)) == 0,
     for (size_t ${p}_n_ = (n) < ${P}_LIST_MAX ? (n) : ${P}_LIST_MAX; \\
          ${p}_n_ != 0; ${p}_n_--)
 #else
+#include <string.h>
+
 #define ${P}_INLINE static inline
 #define ${P}_AT(off) (off)
 #define ${P}_REPEAT(n) \\
@@ -1169,10 +1179,11 @@ struct ${p}_rd {
 """
 
 C_WR_CURSOR = """\
-/* Write cursor over [p, end). */
+/* Write cursor over buf[off, end). Every write checks bounds first. */
 struct ${p}_wr {
-    uint8_t *p;
-    uint8_t *end;
+    uint8_t *buf;
+    size_t off;
+    size_t end;
 };
 """
 
@@ -1305,86 +1316,120 @@ static const uint8_t *${p}_ptr(const uint8_t *base, size_t off) {
 }
 """),
     ("wr_left", """\
-static size_t ${p}_wr_left(const struct ${p}_wr *w) {
-    return (size_t)(w->end - w->p);
+${P}_INLINE size_t ${p}_wr_left(const struct ${p}_wr *w) {
+    return w->end - w->off;
+}
+"""),
+    ("wr_at", """\
+/* Where the byte i past the cursor goes; callers check bounds first. Writers
+ * take the buffer and offset into locals first: a byte store could alias the
+ * cursor, which would make the compiler reload it after every byte. */
+${P}_INLINE uint8_t *${p}_wr_at(uint8_t *buf, size_t off, size_t i) {
+    return &buf[${P}_AT(off + i)];
 }
 """),
     ("wr_u8", """\
-static ${p}_status ${p}_wr_u8(struct ${p}_wr *w, uint8_t v) {
+${P}_INLINE ${p}_status ${p}_wr_u8(struct ${p}_wr *w, uint8_t v) {
     if (${p}_wr_left(w) < 1)
         return ${P}_NOSPACE;
-    w->p[0] = v;
-    w->p += 1;
+    *${p}_wr_at(w->buf, w->off, 0) = v;
+    w->off += 1;
     return ${P}_OK;
 }
 """),
     ("wr_u16", """\
-static ${p}_status ${p}_wr_u16(struct ${p}_wr *w, uint16_t v) {
+${P}_INLINE ${p}_status ${p}_wr_u16(struct ${p}_wr *w, uint16_t v) {
     if (${p}_wr_left(w) < 2)
         return ${P}_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 8);
-    w->p[1] = (uint8_t)v;
-    w->p += 2;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *${p}_wr_at(buf, off, 0) = (uint8_t)(v >> 8);
+    *${p}_wr_at(buf, off, 1) = (uint8_t)v;
+    w->off = off + 2;
     return ${P}_OK;
 }
 """),
     ("wr_u24", """\
-static ${p}_status ${p}_wr_u24(struct ${p}_wr *w, uint32_t v) {
+${P}_INLINE ${p}_status ${p}_wr_u24(struct ${p}_wr *w, uint32_t v) {
     if (${p}_wr_left(w) < 3)
         return ${P}_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 16);
-    w->p[1] = (uint8_t)(v >> 8);
-    w->p[2] = (uint8_t)v;
-    w->p += 3;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *${p}_wr_at(buf, off, 0) = (uint8_t)(v >> 16);
+    *${p}_wr_at(buf, off, 1) = (uint8_t)(v >> 8);
+    *${p}_wr_at(buf, off, 2) = (uint8_t)v;
+    w->off = off + 3;
     return ${P}_OK;
 }
 """),
     ("wr_u32", """\
-static ${p}_status ${p}_wr_u32(struct ${p}_wr *w, uint32_t v) {
+${P}_INLINE ${p}_status ${p}_wr_u32(struct ${p}_wr *w, uint32_t v) {
     if (${p}_wr_left(w) < 4)
         return ${P}_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 24);
-    w->p[1] = (uint8_t)(v >> 16);
-    w->p[2] = (uint8_t)(v >> 8);
-    w->p[3] = (uint8_t)v;
-    w->p += 4;
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    *${p}_wr_at(buf, off, 0) = (uint8_t)(v >> 24);
+    *${p}_wr_at(buf, off, 1) = (uint8_t)(v >> 16);
+    *${p}_wr_at(buf, off, 2) = (uint8_t)(v >> 8);
+    *${p}_wr_at(buf, off, 3) = (uint8_t)v;
+    w->off = off + 4;
     return ${P}_OK;
 }
 """),
     ("wr_raw", """\
-static ${p}_status ${p}_wr_raw(struct ${p}_wr *w, const void *src, size_t n) {
+${P}_INLINE ${p}_status ${p}_wr_raw(struct ${p}_wr *w, const void *src,
+                                  size_t n) {
     if (${p}_wr_left(w) < n)
         return ${P}_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *${p}_wr_at(buf, off, i) = ((const uint8_t *)src)[i];
+#else
     if (n != 0)
-        memcpy(w->p, src, n);
-    w->p += n;
+        memcpy(w->buf + w->off, src, n);
+#endif
+    w->off += n;
     return ${P}_OK;
 }
 """),
     ("wr_zero", """\
-static ${p}_status ${p}_wr_zero(struct ${p}_wr *w, size_t n) {
+${P}_INLINE ${p}_status ${p}_wr_zero(struct ${p}_wr *w, size_t n) {
     if (${p}_wr_left(w) < n)
         return ${P}_NOSPACE;
+#ifdef __bpf__
+    uint8_t *buf = w->buf;
+    size_t off = w->off;
+    for (size_t i = 0; i < n; i++)
+        *${p}_wr_at(buf, off, i) = 0;
+#else
     if (n != 0)
-        memset(w->p, 0, n);
-    w->p += n;
+        memset(w->buf + w->off, 0, n);
+#endif
+    w->off += n;
     return ${P}_OK;
 }
 """),
     ("wr_cstr", """\
-static ${p}_status ${p}_wr_cstr(struct ${p}_wr *w, const struct ${p}_cstr *v) {
+${P}_INLINE ${p}_status ${p}_wr_cstr(struct ${p}_wr *w,
+                                   const struct ${p}_cstr *v) {
+#ifdef __bpf__
+    for (size_t i = 0; i < v->len; i++)
+        if (v->ptr[i] == 0)
+            return ${P}_INVALID;
+#else
     if (v->len != 0 && memchr(v->ptr, 0, v->len) != NULL)
         return ${P}_INVALID;
+#endif
     if (${p}_wr_left(w) < v->len + 1)
         return ${P}_NOSPACE;
     ${p}_wr_raw(w, v->ptr, v->len);
-    w->p[0] = 0;
-    w->p += 1;
-    return ${P}_OK;
+    return ${p}_wr_u8(w, 0);
 }
 """),
     ("cstr_size", """\
-static size_t ${p}_cstr_size(const struct ${p}_cstr *v) {
+${P}_INLINE size_t ${p}_cstr_size(const struct ${p}_cstr *v) {
     return v->len + 1;
 }
 """),
@@ -1499,9 +1544,9 @@ ${decode_body}
 }
 
 ${encode}
-${encode_max}    struct ${p}_wr w = { buf, cap != 0 ? buf + cap : buf };
+${encode_max}    struct ${p}_wr w = { buf, 0, cap };
     ${P}_TRY(${s}_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return ${P}_OK;
 }
 

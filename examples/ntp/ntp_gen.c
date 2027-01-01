@@ -1,77 +1,12 @@
 /* Generated from ntp.pkt -- do not edit. */
 #include "ntp_core.h"
 
-#include <string.h>
-
 /* ---- wire primitives ---------------------------------------------------- */
-
-/* Write cursor over [p, end). */
-struct ntp_wr {
-    uint8_t *p;
-    uint8_t *end;
-};
 
 /* base + off, without adding to a null base. */
 static const uint8_t *ntp_ptr(const uint8_t *base, size_t off) {
     return off != 0 ? base + off : base;
 }
-
-static size_t ntp_wr_left(const struct ntp_wr *w) {
-    return (size_t)(w->end - w->p);
-}
-
-static ntp_status ntp_wr_u8(struct ntp_wr *w, uint8_t v) {
-    if (ntp_wr_left(w) < 1)
-        return NTP_NOSPACE;
-    w->p[0] = v;
-    w->p += 1;
-    return NTP_OK;
-}
-
-static ntp_status ntp_wr_u16(struct ntp_wr *w, uint16_t v) {
-    if (ntp_wr_left(w) < 2)
-        return NTP_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 8);
-    w->p[1] = (uint8_t)v;
-    w->p += 2;
-    return NTP_OK;
-}
-
-static ntp_status ntp_wr_u32(struct ntp_wr *w, uint32_t v) {
-    if (ntp_wr_left(w) < 4)
-        return NTP_NOSPACE;
-    w->p[0] = (uint8_t)(v >> 24);
-    w->p[1] = (uint8_t)(v >> 16);
-    w->p[2] = (uint8_t)(v >> 8);
-    w->p[3] = (uint8_t)v;
-    w->p += 4;
-    return NTP_OK;
-}
-
-static ntp_status ntp_wr_raw(struct ntp_wr *w, const void *src, size_t n) {
-    if (ntp_wr_left(w) < n)
-        return NTP_NOSPACE;
-    if (n != 0)
-        memcpy(w->p, src, n);
-    w->p += n;
-    return NTP_OK;
-}
-
-static ntp_status ntp_wr_zero(struct ntp_wr *w, size_t n) {
-    if (ntp_wr_left(w) < n)
-        return NTP_NOSPACE;
-    if (n != 0)
-        memset(w->p, 0, n);
-    w->p += n;
-    return NTP_OK;
-}
-
-#define NTP_TRY(expr) \
-    do { \
-        ntp_status st_ = (expr); \
-        if (st_ != NTP_OK) \
-            return st_; \
-    } while (0)
 
 /* ---- struct Short ------------------------------------------------------- */
 
@@ -279,9 +214,9 @@ ntp_status ntp_packet_decode(struct ntp_packet *out, const uint8_t *buf,
 
 ntp_status ntp_packet_encode(const struct ntp_packet *in, uint8_t *buf,
                              size_t cap, size_t *written) {
-    struct ntp_wr w = { buf, cap != 0 ? buf + cap : buf };
+    struct ntp_wr w = { buf, 0, cap };
     NTP_TRY(ntp_packet_write(&w, in));
-    *written = (size_t)(w.p - buf);
+    *written = w.off;
     return NTP_OK;
 }
 
