@@ -25,9 +25,17 @@ static_assert((NTP_CAP & (NTP_CAP - 1)) == 0,
 #endif
 #define NTP_INLINE static inline __attribute__((always_inline))
 #define NTP_AT(off) ((off) & (NTP_CAP - 1))
+/* Whether *n is nonzero. The empty asm hides *n from the compiler, which
+ * could otherwise prove the loop ends on its own and drop the count, leaving
+ * the verifier a loop it cannot bound. It is libbpf's barrier_var(). */
+NTP_INLINE bool ntp_more(size_t *n) {
+    __asm__ volatile("" : "+r"(*n));
+    return *n != 0;
+}
+
 #define NTP_REPEAT(n) \
     for (size_t ntp_n_ = (n) < NTP_LIST_MAX ? (n) : NTP_LIST_MAX; \
-         ntp_n_ != 0; ntp_n_--)
+         ntp_more(&ntp_n_); ntp_n_--)
 #else
 #include <string.h>
 

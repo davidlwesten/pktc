@@ -519,7 +519,12 @@ construct is a bounded read. Decode is therefore split in two layers
   iteration at a time and the read offset differs in each, so a loop
   bounded only by the message length exhausts its budget, with plain
   `for` loops and with `bpf_repeat` alike; a small constant cap keeps it
-  to a few hundred instructions.
+  to a few hundred instructions. The cap only holds if the count survives
+  optimization: every element takes at least its minimum size, so the
+  compiler can prove the loop reaches the end of the list first and drop
+  the count, which clang 20 does for STUN's attribute list. An empty
+  `asm` in the loop condition, as in libbpf's `barrier_var()`, hides the
+  count from the compiler and keeps it.
 - *The friendly layer*, `_gen.c`, is the public API: `_decode` with
   pointer views and the list iterators, calling the core and turning
   offsets into pointers, plus all of encode. BPF encoding is planned

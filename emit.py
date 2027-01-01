@@ -1247,9 +1247,17 @@ static_assert((${P}_CAP & (${P}_CAP - 1)) == 0,
 #endif
 #define ${P}_INLINE static inline __attribute__((always_inline))
 #define ${P}_AT(off) ((off) & (${P}_CAP - 1))
+/* Whether *n is nonzero. The empty asm hides *n from the compiler, which
+ * could otherwise prove the loop ends on its own and drop the count, leaving
+ * the verifier a loop it cannot bound. It is libbpf's barrier_var(). */
+${P}_INLINE bool ${p}_more(size_t *n) {
+    __asm__ volatile("" : "+r"(*n));
+    return *n != 0;
+}
+
 #define ${P}_REPEAT(n) \\
     for (size_t ${p}_n_ = (n) < ${P}_LIST_MAX ? (n) : ${P}_LIST_MAX; \\
-         ${p}_n_ != 0; ${p}_n_--)
+         ${p}_more(&${p}_n_); ${p}_n_--)
 #else
 #include <string.h>
 

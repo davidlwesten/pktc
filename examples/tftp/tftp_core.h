@@ -25,9 +25,17 @@ static_assert((TFTP_CAP & (TFTP_CAP - 1)) == 0,
 #endif
 #define TFTP_INLINE static inline __attribute__((always_inline))
 #define TFTP_AT(off) ((off) & (TFTP_CAP - 1))
+/* Whether *n is nonzero. The empty asm hides *n from the compiler, which
+ * could otherwise prove the loop ends on its own and drop the count, leaving
+ * the verifier a loop it cannot bound. It is libbpf's barrier_var(). */
+TFTP_INLINE bool tftp_more(size_t *n) {
+    __asm__ volatile("" : "+r"(*n));
+    return *n != 0;
+}
+
 #define TFTP_REPEAT(n) \
     for (size_t tftp_n_ = (n) < TFTP_LIST_MAX ? (n) : TFTP_LIST_MAX; \
-         tftp_n_ != 0; tftp_n_--)
+         tftp_more(&tftp_n_); tftp_n_--)
 #else
 #include <string.h>
 

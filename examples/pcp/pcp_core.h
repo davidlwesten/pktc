@@ -25,9 +25,17 @@ static_assert((PCP_CAP & (PCP_CAP - 1)) == 0,
 #endif
 #define PCP_INLINE static inline __attribute__((always_inline))
 #define PCP_AT(off) ((off) & (PCP_CAP - 1))
+/* Whether *n is nonzero. The empty asm hides *n from the compiler, which
+ * could otherwise prove the loop ends on its own and drop the count, leaving
+ * the verifier a loop it cannot bound. It is libbpf's barrier_var(). */
+PCP_INLINE bool pcp_more(size_t *n) {
+    __asm__ volatile("" : "+r"(*n));
+    return *n != 0;
+}
+
 #define PCP_REPEAT(n) \
     for (size_t pcp_n_ = (n) < PCP_LIST_MAX ? (n) : PCP_LIST_MAX; \
-         pcp_n_ != 0; pcp_n_--)
+         pcp_more(&pcp_n_); pcp_n_--)
 #else
 #include <string.h>
 

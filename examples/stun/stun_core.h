@@ -25,9 +25,17 @@ static_assert((STUN_CAP & (STUN_CAP - 1)) == 0,
 #endif
 #define STUN_INLINE static inline __attribute__((always_inline))
 #define STUN_AT(off) ((off) & (STUN_CAP - 1))
+/* Whether *n is nonzero. The empty asm hides *n from the compiler, which
+ * could otherwise prove the loop ends on its own and drop the count, leaving
+ * the verifier a loop it cannot bound. It is libbpf's barrier_var(). */
+STUN_INLINE bool stun_more(size_t *n) {
+    __asm__ volatile("" : "+r"(*n));
+    return *n != 0;
+}
+
 #define STUN_REPEAT(n) \
     for (size_t stun_n_ = (n) < STUN_LIST_MAX ? (n) : STUN_LIST_MAX; \
-         stun_n_ != 0; stun_n_--)
+         stun_more(&stun_n_); stun_n_--)
 #else
 #include <string.h>
 
