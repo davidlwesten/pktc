@@ -389,10 +389,10 @@ stages and writes `<proto>_gen.h`, `<proto>_core.h` and `<proto>_gen.c`
 prefix still comes from `protocol`, and so does the include guard
 (`<PROTO>_GEN_H`), which stays unique per protocol whatever the file is
 called. File and C names are separate because a project embedding the
-code has its own file layout: libpcp keeps PCP's wire format in
-`wire.h`/`wire.c`, but its C names have to start with `pcp_`. Making
-`protocol pcp_wire` produce the file name would have dragged the prefix
-along. `NAME` is a bare file name; `-o` picks the directory.
+code may have its own file layout, such as generated code in `wire.h`
+and `wire.c` with C names that still start with `pcp_`. Spelling the file
+name through `protocol` would have dragged the prefix along. `NAME` is a
+bare file name; `-o` picks the directory.
 
 ## Testing
 
