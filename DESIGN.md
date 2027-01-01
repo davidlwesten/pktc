@@ -262,8 +262,9 @@ started as a hand-written target for the emitter.
   program may define), longer messages are rejected, and so are lists of
   more than `<P>_LIST_MAX` elements (default 32).
 - **Encoding a variable-length payload copies it** into the output buffer.
-  Scatter-gather output (header bytes plus pointers for `writev`) and a
-  reserve-then-fill API are possible later additions.
+  Scatter-gather output (header bytes plus pointers for `writev`) is a
+  possible later addition; writing nested values in place is planned
+  (see "BPF encoding" in the roadmap).
 
 ## Validation
 
@@ -513,8 +514,8 @@ construct is a bounded read. Decode is therefore split in two layers
   to a few hundred instructions.
 - *The friendly layer*, `_gen.c`, is the public API: `_decode` with
   pointer views and the list iterators, calling the core and turning
-  offsets into pointers, plus all of encode. BPF gets an encoder only
-  when an XDP program needs one.
+  offsets into pointers, plus all of encode. BPF encoding is planned
+  below.
 
 Steps:
 1. Done: core plus friendly decode. Decode is as fast as before with gcc
@@ -533,6 +534,89 @@ Steps:
    than `<P>_CAP`, or hold a list longer than `<P>_LIST_MAX`.
 5. A core iterator for lists, so a BPF program need not walk them with
    the cursor and `_read` by hand.
+
+**BPF encoding.** The same STUN server builds its answer in XDP, and
+should not hand-write the layout pktc already knows. The buffer an
+encoder is given is the one that gets sent, so nothing is encoded
+anywhere else first and copied in. The current encoder cannot do that
+for nested values: a STUN answer's XOR-MAPPED-ADDRESS value is an
+encoded Address, which the caller encodes into a buffer of its own and
+points the attribute's `value` at. A BPF program cannot follow such a
+pointer, and the copy is what the rule above excludes. Encoding is
+therefore written from the outside in, through the caller's cursor:
+
+- *Open fields.* A field is open if `in` cannot hold its contents by
+  value: `u8[len]`, `u8[..]`, `cstr`, lists, and structs or switches
+  that contain one. Fixed-size fields, fixed structs, and switches whose
+  arms are all fixed are closed (STUN's Address is closed throughout).
+- *A struct with no open field* gets `<struct>_write(w, in)`, which
+  writes it whole.
+- *Every open field* gets `<struct>_<field>_begin(w, in, &open)` and
+  `<struct>_<field>_end(w, in, &open)`. Begin writes the closed fields
+  since the previous open one, with any length field for this one as
+  zero, and records in `open` where the contents start and where the
+  length goes. The caller then writes the contents with the same
+  cursor: nested `_write`s or `_begin`/`_end` pairs, list elements, or
+  bytes with `<p>_wr_raw`. End measures them, patches the length (or
+  returns `INVALID` if it does not fit), writes the padding or a
+  `cstr`'s NUL, and, for the last open field, the closed fields after
+  it. Ends with nothing to do are generated anyway, so the caller's code
+  does not depend on the kind of field.
+- *Arguments.* `in` is the public struct; begin and end read only its
+  closed members. `struct <p>_open { size_t start; size_t length_at; }`
+  is the caller's: `start` is also where the caller finds the contents
+  afterwards, for instance to fill in a checksum.
+- *Order is the caller's job.* Calls must follow the schema's field
+  order, with the chosen switch arm matching its tag. Nothing checks
+  this at run time: a mistake writes wrong bytes, never out of bounds,
+  because every write goes through the bounded cursor.
+- *The cursor* moves into `_core.h` as an index cursor,
+  `struct <p>_wr { uint8_t *buf; size_t off; size_t end; }`, masked with
+  `<P>_AT` under `__bpf__` like the read cursor, with loops in place of
+  `memcpy`, `memset` and `memchr`. Under `__bpf__` the buffer must hold
+  `<P>_CAP` bytes.
+- *The public encoder* is built on top: `<msg>_encode` calls begin,
+  writes each open field from its pointer view, and calls end, so its
+  API and output do not change. `_encoded_size` stays as it is.
+  Patching lengths instead of computing them first also makes native
+  encoding a single pass.
+
+For the STUN answer, with `TRY` returning on any status but `OK`:
+
+```c
+struct stun_wire_wr w = { buf, 0, STUN_WIRE_CAP };
+struct stun_wire_open attributes, value;
+struct stun_wire_message m = { .type = STUN_WIRE_TYPE_BINDING_SUCCESS };
+memcpy(m.transaction_id, request.transaction_id, 12);
+TRY(stun_wire_message_attributes_begin(&w, &m, &attributes));
+
+struct stun_wire_attribute a = {
+    .type = STUN_WIRE_ATTRIBUTE_TYPE_XOR_MAPPED_ADDRESS,
+};
+TRY(stun_wire_attribute_value_begin(&w, &a, &value));
+TRY(stun_wire_address_write(&w, &xored));
+TRY(stun_wire_attribute_value_end(&w, &a, &value));
+
+a.type = STUN_WIRE_ATTRIBUTE_TYPE_FINGERPRINT;
+TRY(stun_wire_attribute_value_begin(&w, &a, &value));
+TRY(stun_wire_fingerprint_write(&w, &(struct stun_wire_fingerprint){ 0 }));
+TRY(stun_wire_attribute_value_end(&w, &a, &value));
+TRY(stun_wire_message_attributes_end(&w, &m, &attributes));
+/* the CRC covers the message up to FINGERPRINT, length included */
+```
+
+The caller then writes the CRC at `value.start` with a cursor over
+those four bytes. The XOR with the cookie and the CRC are STUN's rules,
+not layout, and stay with the caller.
+
+Steps:
+1. The index write cursor in `_core.h`, with loops instead of libc, and
+   the public encoder on it; benchmarks as fast as before.
+2. `_write` for structs with no open field, and `_begin`/`_end` for
+   open fields, in `_core.h`; the public encoder rebuilt on them.
+   Tests: encoding through the cursor API gives the same bytes as the
+   public encoder, and the BPF build check covers the encoders.
+3. The STUN server's XDP program builds its answer with them.
 
 **Smaller items:**
 - `INVALID` does not say which field failed, which makes bad packets
